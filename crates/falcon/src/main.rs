@@ -6,6 +6,8 @@ mod worker_codex;
 mod worker_claude;
 #[cfg(feature = "worker-agy")]
 mod worker_agy;
+#[cfg(feature = "core")]
+mod tokens;
 #[cfg(feature = "worker-fake")]
 mod worker_fake;
 
@@ -27,6 +29,11 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         [run, flag, agent, prompt] if run == "run" && flag == "--agent" => {
             let response = core::run(std::path::Path::new("."), agent, prompt)?;
             println!("{response}");
+            Ok(())
+        }
+        #[cfg(feature = "core")]
+        [command, rest @ ..] if command == "tokens" => {
+            print!("{}", tokens::report(std::path::Path::new("."), rest)?);
             Ok(())
         }
         _ => Err("usage: falcon --version | falcon run --agent <name> <prompt>".into()),
