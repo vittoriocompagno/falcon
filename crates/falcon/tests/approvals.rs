@@ -428,3 +428,21 @@ fn approvals_list_strips_control_characters() {
         "{list:?}"
     );
 }
+
+/// M14-2: bidirectional controls (a right-to-left override can show "deny" as
+/// "approve" backwards) are shown as spaces too.
+#[test]
+fn approvals_list_strips_bidirectional_controls() {
+    let root = root(&[("capofila", "x", 0)]);
+    Session::start(root.path(), "capofila", None).call(
+        "ask_user",
+        json!({"question": "pay 10 EUR\u{202E}0001\u{202C} \u{2066}x\u{2069}\u{200F}\u{2028}y"}),
+    );
+    let list = stdout(&falcon(&root, "x", &["approvals"]));
+    assert!(list.contains("pay 10 EUR"), "{list}");
+    for c in [
+        '\u{202E}', '\u{202C}', '\u{2066}', '\u{2069}', '\u{200F}', '\u{2028}',
+    ] {
+        assert!(!list.contains(c), "{c:?} in {list:?}");
+    }
+}

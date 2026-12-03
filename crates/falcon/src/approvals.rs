@@ -283,12 +283,13 @@ pub(crate) fn command(root: &Path, command: &str, args: &[String]) -> Result<Str
             }
             let mut out = String::from("id\tagent\tkind\tasked\tquestion\n");
             for request in pending {
-                // Control characters (escape sequences, carriage returns) could
-                // rewrite the terminal line; each becomes a space.
+                // Control characters (escape sequences, carriage returns),
+                // line separators and bidirectional controls could rewrite or
+                // reorder the terminal line; each becomes a space.
                 let question: String = request
                     .question
                     .chars()
-                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .map(|c| if unsafe_on_terminal(c) { ' ' } else { c })
                     .collect();
                 out.push_str(&format!(
                     "{}\t{}\t{}\t{}\t{question}\n",
@@ -372,4 +373,22 @@ fn ask_user(context: &Context, arguments: &Value) -> Outcome {
         .as_str()
         .ok_or("missing string argument: question")?;
     ask(context, "ask_user", question, "")
+}
+
+/// Characters that change how a terminal shows the rest of a line: control
+/// characters, line and paragraph separators, and the bidirectional marks,
+/// embeddings, overrides and isolates (U+061C, U+200E-U+200F, U+202A-U+202E,
+/// U+2066-U+2069).
+fn unsafe_on_terminal(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
