@@ -5,6 +5,8 @@ mod mcp;
 #[cfg(feature = "core")]
 mod queue;
 #[cfg(feature = "core")]
+mod routines;
+#[cfg(feature = "core")]
 mod supervisor;
 #[cfg(feature = "core")]
 mod tokens;

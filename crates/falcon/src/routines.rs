@@ -1,0 +1,318 @@
+//! Routines enqueue normal tasks, so retries and worker isolation remain in the daemon.
+use rusqlite::{Connection, TransactionBehavior, params};
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    io::{Read, Write},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    path::Path,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const MAX_HEADERS: usize = 8192;
+
+#[derive(Deserialize)]
+struct Config {
+    webhook_listen: Option<SocketAddr>,
+    #[serde(default)]
+    routines: Vec<Routine>,
+}
+#[derive(Clone, Deserialize)]
+struct Routine {
+    name: String,
+    agent: String,
+    prompt: String,
+    every_seconds: Option<u64>,
+    daily_utc: Option<String>,
+    webhook_token_env: Option<String>,
+}
+struct Hook {
+    routine: Routine,
+    token: Vec<u8>,
+}
+
+/// Validates everything and binds the webhook socket before starting background threads.
+pub(crate) fn start(root: &Path, database: &Path) -> Result<()> {
+    let config: Config = toml::from_str(&std::fs::read_to_string(root.join("falcon.toml"))?)?;
+    if config.routines.is_empty() {
+        return Ok(());
+    }
+    let mut names = HashSet::new();
+    let mut scheduled = Vec::new();
+    let mut hooks = Vec::new();
+    for routine in config.routines {
+        if routine.name.is_empty()
+            || !routine
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            || !names.insert(routine.name.clone())
+        {
+            return Err(
+                "routine names must be unique and contain only letters, digits, _ or -".into(),
+            );
+        }
+        crate::core::single_component(&routine.agent)?;
+        if routine.prompt.is_empty() {
+            return Err("routine prompt must not be empty".into());
+        }
+        if routine.every_seconds == Some(0)
+            || routine.every_seconds.is_some_and(|x| x > i64::MAX as u64)
+            || (routine.every_seconds.is_some() && routine.daily_utc.is_some())
+        {
+            return Err("routine must specify a positive every_seconds or a daily_utc time".into());
+        }
+        if let Some(time) = &routine.daily_utc {
+            parse_daily(time)?;
+        }
+        if routine.every_seconds.is_some() || routine.daily_utc.is_some() {
+            scheduled.push(routine.clone());
+        }
+        if let Some(var) = &routine.webhook_token_env {
+            if var.is_empty() || !var.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                return Err("invalid webhook token environment variable name".into());
+            }
+            let token = std::env::var(var)
+                .map_err(|_| format!("webhook token environment variable {var} is missing"))?;
+            if token.is_empty() || token.contains(['\r', '\n']) {
+                return Err(format!("webhook token environment variable {var} is invalid").into());
+            }
+            hooks.push(Hook {
+                routine: routine.clone(),
+                token: token.into_bytes(),
+            });
+        }
+        if routine.every_seconds.is_none()
+            && routine.daily_utc.is_none()
+            && routine.webhook_token_env.is_none()
+        {
+            return Err(format!("routine {} has no trigger", routine.name).into());
+        }
+    }
+    let listener = if hooks.is_empty() {
+        None
+    } else {
+        let address = config
+            .webhook_listen
+            .ok_or("webhook_listen is required for webhook routines")?;
+        if !matches!(address.ip(), IpAddr::V4(ip) if ip.is_loopback())
+            && !matches!(address.ip(), IpAddr::V6(ip) if ip.is_loopback())
+        {
+            return Err("webhook_listen must use a loopback address".into());
+        }
+        Some(TcpListener::bind(address)?)
+    };
+    // SAFETY: daemon startup is still single-threaded; no worker can observe these variables.
+    for hook in &hooks {
+        if let Some(name) = &hook.routine.webhook_token_env {
+            unsafe {
+                std::env::remove_var(name);
+            }
+        }
+    }
+    if !scheduled.is_empty() {
+        let conn = Connection::open(database)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS routine_runs (name TEXT NOT NULL, scheduled_at INTEGER NOT NULL, PRIMARY KEY(name, scheduled_at));")?;
+        let database = database.to_path_buf();
+        thread::spawn(move || {
+            let mut last_seen = HashMap::new();
+            loop {
+                match SystemTime::now().duration_since(UNIX_EPOCH) {
+                    Ok(now) => {
+                        for routine in &scheduled {
+                            if let Some(slot) = slot(routine, now.as_secs())
+                                && last_seen.get(&routine.name) != Some(&slot)
+                            {
+                                match enqueue_scheduled(&database, routine, slot) {
+                                    Ok(()) => {
+                                        last_seen.insert(routine.name.clone(), slot);
+                                    }
+                                    Err(error) => eprintln!("routine {}: {error}", routine.name),
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => eprintln!("routine clock: {error}"),
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
+    if let Some(listener) = listener {
+        let hooks = Arc::new(hooks);
+        let database = database.to_path_buf();
+        thread::spawn(move || {
+            for connection in listener.incoming() {
+                match connection {
+                    Ok(stream) => {
+                        if let Err(error) = serve(stream, &hooks, &database) {
+                            eprintln!("webhook request: {error}");
+                        }
+                    }
+                    Err(error) => eprintln!("webhook listener: {error}"),
+                }
+            }
+        });
+    }
+    Ok(())
+}
+fn parse_daily(value: &str) -> Result<u64> {
+    let (hour, minute) = value.split_once(':').ok_or("daily_utc must be HH:MM")?;
+    if hour.len() != 2 || minute.len() != 2 {
+        return Err("daily_utc must be HH:MM".into());
+    }
+    let h: u64 = hour.parse()?;
+    let m: u64 = minute.parse()?;
+    if h > 23 || m > 59 {
+        return Err("daily_utc must be HH:MM".into());
+    }
+    Ok(h * 3600 + m * 60)
+}
+fn slot(routine: &Routine, now: u64) -> Option<i64> {
+    let timestamp = if let Some(period) = routine.every_seconds {
+        now - now % period
+    } else {
+        let today = now - now % 86400;
+        let target = today + parse_daily(routine.daily_utc.as_deref()?).ok()?;
+        if target > now {
+            return None;
+        }
+        target
+    };
+    i64::try_from(timestamp).ok()
+}
+fn connect(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(conn)
+}
+fn enqueue_scheduled(path: &Path, routine: &Routine, at: i64) -> rusqlite::Result<()> {
+    let mut conn = connect(path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO routine_runs(name,scheduled_at) VALUES (?1,?2)",
+        params![routine.name, at],
+    )?;
+    if inserted == 1 {
+        tx.execute(
+            "INSERT INTO tasks(agent,prompt,status) VALUES (?1,?2,'queued')",
+            params![routine.agent, routine.prompt],
+        )?;
+    }
+    tx.commit()
+}
+fn same_token(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+    }
+    diff == 0
+}
+fn serve(mut stream: TcpStream, hooks: &[Hook], database: &Path) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while buf.len() < MAX_HEADERS && !buf.ends_with(b"\r\n\r\n") {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if stream.read(&mut byte)? == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+    let body_length = std::str::from_utf8(&buf).ok().and_then(|headers| {
+        let fields: Vec<_> = headers
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .collect();
+        if fields
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            return None;
+        }
+        let lengths: Vec<_> = fields
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+            .collect();
+        match lengths.as_slice() {
+            [] => Some(0),
+            [(_, value)] => value
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|length| *length <= 65536),
+            _ => None,
+        }
+    });
+    let mut body_valid = false;
+    if let Some(mut remaining) = body_length {
+        let mut chunk = [0u8; 4096];
+        while remaining > 0 && Instant::now() < deadline {
+            let size = remaining.min(chunk.len());
+            match stream.read(&mut chunk[..size]) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => remaining -= count,
+            }
+        }
+        body_valid = remaining == 0;
+    }
+    let status = if !buf.ends_with(b"\r\n\r\n") || !body_valid {
+        "400 Bad Request"
+    } else if let Ok(headers) = std::str::from_utf8(&buf) {
+        let mut lines = headers.split("\r\n");
+        let request = lines.next().unwrap_or_default();
+        let mut parts = request.split_whitespace();
+        let method = parts.next();
+        let path = parts.next();
+        let version = parts.next();
+        if method != Some("POST") || version != Some("HTTP/1.1") || parts.next().is_some() {
+            "400 Bad Request"
+        } else {
+            let path = path.unwrap_or_default();
+            if let Some(hook) = hooks
+                .iter()
+                .find(|h| path.strip_prefix("/hooks/") == Some(h.routine.name.as_str()))
+            {
+                let mut authorization = lines
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.trim());
+                let token = authorization.next().and_then(|v| v.strip_prefix("Bearer "));
+                if authorization.next().is_some()
+                    || !token.is_some_and(|t| same_token(t.as_bytes(), &hook.token))
+                {
+                    "401 Unauthorized"
+                } else {
+                    match connect(database).and_then(|conn| {
+                        conn.execute(
+                            "INSERT INTO tasks(agent,prompt,status) VALUES (?1,?2,'queued')",
+                            params![hook.routine.agent, hook.routine.prompt],
+                        )
+                    }) {
+                        Ok(_) => "202 Accepted",
+                        Err(_) => "500 Internal Server Error",
+                    }
+                }
+            } else {
+                "404 Not Found"
+            }
+        }
+    } else {
+        "400 Bad Request"
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()
+}
