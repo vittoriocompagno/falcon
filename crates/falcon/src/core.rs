@@ -65,6 +65,9 @@ struct Agent {
     primary: WorkerSpec,
     #[serde(default)]
     failover: Vec<WorkerSpec>,
+    /// Opt-in: idle sessions of this agent are summarized by the paid `loop` worker.
+    #[serde(default)]
+    idle_compaction: bool,
 }
 
 impl Agent {
@@ -73,10 +76,14 @@ impl Agent {
             let available = (spec.worker == "fake" && cfg!(feature = "worker-fake"))
                 || (spec.worker == "claude" && cfg!(feature = "worker-claude"))
                 || (spec.worker == "codex" && cfg!(feature = "worker-codex"))
-                || (spec.worker == "agy" && cfg!(feature = "worker-agy"));
+                || (spec.worker == "agy" && cfg!(feature = "worker-agy"))
+                || (spec.worker == "loop" && cfg!(feature = "worker-loop"));
             if !available {
                 return Err(format!("worker unavailable: {}", spec.worker).into());
             }
+        }
+        if self.idle_compaction && !self.chain().any(|spec| spec.worker == "loop") {
+            return Err("idle_compaction requires a loop worker in agent.toml".into());
         }
         Ok(())
     }
@@ -177,6 +184,30 @@ pub(crate) fn invalid_agents(root: &Path) -> Result<Vec<(String, String)>> {
     }
     invalid.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(invalid)
+}
+
+/// Valid agents that opted into idle compaction (`idle_compaction = true`), by name.
+#[cfg(feature = "worker-loop")]
+pub(crate) fn idle_compaction_agents(root: &Path) -> Result<Vec<String>> {
+    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    let agents_dir = root.join(&config.agents_dir);
+    if !agents_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut enabled = Vec::new();
+    for entry in fs::read_dir(agents_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.path().is_dir() || validate_agent(root, &name).is_err() {
+            continue;
+        }
+        let agent: Agent = toml::from_str(&fs::read_to_string(entry.path().join("agent.toml"))?)?;
+        if agent.idle_compaction {
+            enabled.push(name);
+        }
+    }
+    enabled.sort();
+    Ok(enabled)
 }
 
 pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Chain {
@@ -318,6 +349,11 @@ pub(crate) fn save_response(
         params![task_id, prompt, response.text, superseded, result.worker, response.model.as_deref().unwrap_or(&result.model), response.quota_exhausted, result.mcp_enabled, response.overage],
     )?;
     let turn_id = tx.last_insert_rowid();
+    #[cfg(feature = "worker-loop")]
+    tx.execute(
+        "INSERT INTO turn_completion(turn_id,completed_at) VALUES (?1,unixepoch())",
+        [turn_id],
+    )?;
     for usage in &response.usage {
         tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported, input_interpreted, mcp_enabled, overage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", params![task_id, turn_id, agent_name, result.worker, response.model.as_deref().unwrap_or(&result.model), usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported, usage.input_interpreted, result.mcp_enabled, response.overage])?;
     }
@@ -445,6 +481,8 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
     if !has_mcp {
         tx.execute("ALTER TABLE ledger ADD COLUMN mcp_enabled INTEGER", [])?;
     }
+    #[cfg(feature = "worker-loop")]
+    crate::worker_loop::migrate(&tx)?;
     tx.commit()?;
     Ok((db, path))
 }
@@ -517,6 +555,10 @@ fn invoke(
 ) -> Result<Response> {
     if !(1..=86400).contains(&timeout) {
         return Err("worker_timeout_seconds must be between 1 and 86400".into());
+    }
+    #[cfg(feature = "worker-loop")]
+    if agent.worker == "loop" {
+        return crate::worker_loop::run(root, dir, &agent.model, instructions, prompt, timeout);
     }
     #[cfg(feature = "worker-fake")]
     if agent.worker == "fake" {

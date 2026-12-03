@@ -18,6 +18,8 @@ mod worker_claude;
 mod worker_codex;
 #[cfg(feature = "worker-fake")]
 mod worker_fake;
+#[cfg(feature = "worker-loop")]
+mod worker_loop;
 
 fn main() {
     if let Err(error) = execute() {
@@ -38,6 +40,9 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
     }
+    // Before any thread starts: no command-line worker may inherit the loop API key.
+    #[cfg(feature = "worker-loop")]
+    worker_loop::capture_key(std::path::Path::new("."));
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "core")]
@@ -67,6 +72,8 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
+        #[cfg(feature = "worker-loop")]
+        [cmd] if cmd == "compact" => worker_loop::compact(std::path::Path::new(".")),
         #[cfg(feature = "core")]
         [cmd] if cmd == "daemon" => queue::daemon(std::path::Path::new(".")),
         #[cfg(feature = "core")]
