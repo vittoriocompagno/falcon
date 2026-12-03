@@ -1,4 +1,8 @@
-#![cfg(all(unix, feature = "mcp"))]
+#![cfg(all(
+    unix,
+    feature = "mcp",
+    any(feature = "worker-claude", feature = "worker-codex")
+))]
 //! The worker CLIs receive Falcon's MCP server only when `mcp = true`. Each fake
 //! CLI starts the server exactly as configured and lists its tools, so the test
 //! proves the launch line works, not only that it is printed.
@@ -42,6 +46,7 @@ fn root_with_agent(worker: &str, mcp: bool, skills: &Path) -> tempfile::TempDir 
     root
 }
 
+#[cfg(feature = "worker-claude")]
 fn fake_claude(dir: &Path) {
     let fake = dir.join("claude");
     fs::write(

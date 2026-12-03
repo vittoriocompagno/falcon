@@ -34,6 +34,10 @@ struct Agent {
 }
 
 /// How a worker CLI starts Falcon's MCP server: `falcon __mcp --root .. --agent ..`.
+#[cfg_attr(
+    not(any(feature = "worker-claude", feature = "worker-codex")),
+    allow(dead_code)
+)]
 pub(crate) struct McpServer {
     pub command: PathBuf,
     pub args: Vec<String>,
