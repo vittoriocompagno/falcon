@@ -1,7 +1,9 @@
 //! Static site publication to Cloudflare Pages, exposed as the `site_publish` tool.
 //!
-//! Publishing needs the user's yes: without `confirmed = true` the tool only
-//! checks the folder and returns the plan, telling the model to ask the user.
+//! Publishing needs the user's yes: without `approval_id` the tool checks the
+//! folder, returns the plan and records an approval request bound to that exact
+//! plan (see [`crate::approvals`]). With the id of an approved request for the
+//! same folder, project and files it goes on; the model cannot approve itself.
 //! The upload itself is not wired yet: until a Cloudflare account is chosen the
 //! tool never sends anything anywhere. The API token would come only from the
 //! environment variable named in `[sites] api_token_env`, injected by keytwig.
@@ -56,9 +58,9 @@ const TOOLS: &[Tool] = &[Tool {
     name: "site_publish",
     summary: "",
     description: |_| {
-        "Plan publishing a static site folder of the Falcon root to Cloudflare Pages; publish only after the user's ok.".into()
+        "Plan publishing a static site folder of the Falcon root to Cloudflare Pages. Without approval_id it asks the user (ask_user) and you end your turn; once woken with a yes, call it again with that approval_id.".into()
     },
-    schema: || json!({"type":"object","properties":{"dir":{"type":"string"},"confirmed":{"type":"boolean"}},"required":["dir"]}),
+    schema: || json!({"type":"object","properties":{"dir":{"type":"string"},"approval_id":{"type":"integer"}},"required":["dir"]}),
     call: publish,
     extra: false,
 }];
@@ -207,9 +209,17 @@ fn publish(context: &Context, arguments: &Value) -> Outcome {
     let dir = arguments["dir"]
         .as_str()
         .ok_or("missing string argument: dir")?;
-    let confirmed = match &arguments["confirmed"] {
-        Value::Null => false,
-        value => value.as_bool().ok_or("confirmed must be true or false")?,
+    if !arguments["confirmed"].is_null() {
+        return Err("confirmed is not accepted: publishing needs the user's approval; call site_publish without approval_id to ask for it".into());
+    }
+    let approval = match &arguments["approval_id"] {
+        Value::Null => None,
+        value => Some(
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+                .ok_or("approval_id must be an integer")?,
+        ),
     };
     let settings = settings(&context.root)?;
     let path = site_dir(&context.root, dir)?;
@@ -234,12 +244,40 @@ fn publish(context: &Context, arguments: &Value) -> Outcome {
     if files.len() > PLAN_LINES {
         plan.push(format!("... and {} more", files.len() - PLAN_LINES));
     }
-    if !confirmed {
-        plan.push(
-            "Not published. Ask the user with ask_user whether to publish this plan; only after they say yes, call site_publish again with confirmed = true."
-                .into(),
-        );
+    // What the user approves: the folder, the project and every file with its size.
+    let binding = std::iter::once(format!("{dir}\n{project}"))
+        .chain(files.iter().map(|(name, size)| format!("{name} {size}")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Some(approval) = approval else {
+        let asked = crate::approvals::ask(context, "site_publish", &plan.join("\n"), &binding)?;
+        plan.push(format!("Not published. {asked}"));
         return Ok(plan.join("\n"));
+    };
+    let state = crate::approvals::state(&context.root, approval)
+        .map_err(|e| {
+            eprintln!("falcon: approvals: {e}");
+            "the approval store is unavailable".to_owned()
+        })?
+        .filter(|state| state.agent == context.agent && state.kind == "site_publish")
+        .ok_or_else(|| format!("no site_publish approval {approval} of yours"))?;
+    match state.status.as_str() {
+        "approved" => {}
+        "pending" => {
+            return Err(format!(
+                "approval {approval} is still waiting for the user; end your turn, Falcon wakes you with the answer. nothing was published"
+            ));
+        }
+        other => {
+            return Err(format!(
+                "approval {approval} is {other}: the user said no. nothing was published"
+            ));
+        }
+    }
+    if state.payload != binding {
+        return Err(format!(
+            "the site or its project changed after approval {approval}; call site_publish without approval_id to ask again. nothing was published"
+        ));
     }
     let missing: Vec<&str> = [
         ("cloudflare_account", settings.cloudflare_account.is_none()),

@@ -19,10 +19,14 @@ struct Server {
 
 impl Server {
     fn start(root: &Path, home: &Path) -> Server {
+        Server::start_as(root, home, "publisher")
+    }
+
+    fn start_as(root: &Path, home: &Path, agent: &str) -> Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_falcon"))
             .args(["__mcp", "--root"])
             .arg(root)
-            .args(["--agent", "publisher"])
+            .args(["--agent", agent])
             .env("HOME", home)
             .env("FALCON_TEST_CF_TOKEN", "not-a-real-token")
             .stdin(Stdio::piped())
@@ -91,6 +95,31 @@ fn root(extra_config: &str) -> (TempDir, TempDir) {
     (root, home)
 }
 
+/// `falcon approve|deny <id>` in the root, as the user at the terminal.
+fn decide(root: &Path, verb: &str, id: i64) {
+    let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root)
+        .env("USER", "vittorio")
+        .args([verb, &id.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `falcon approvals` in the root.
+fn approvals(root: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root)
+        .arg("approvals")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// Every path under `dir`, to show a call changed nothing.
 fn snapshot(dir: &Path) -> Vec<(PathBuf, u64)> {
     let mut found = Vec::new();
@@ -126,10 +155,10 @@ fn site_tool_is_always_visible() {
 }
 
 #[test]
-fn without_ok_it_only_plans_and_asks_the_user() {
+fn without_approval_it_plans_and_asks_the_user() {
     let (root, home) = root("");
     let mut server = Server::start(root.path(), home.path());
-    let before = snapshot(root.path());
+    let before = snapshot(&root.path().join("site"));
 
     let (error, text) = server.publish(json!({"dir":"site"}));
 
@@ -139,33 +168,18 @@ fn without_ok_it_only_plans_and_asks_the_user() {
     assert!(text.contains("index.html"), "{text}");
     assert!(text.contains("css/style.css"), "{text}");
     assert!(text.contains("Not published"), "{text}");
-    assert!(text.contains("ask_user"), "{text}");
-    assert!(text.contains("confirmed = true"), "{text}");
+    assert!(text.contains("Approval 1 requested"), "{text}");
+    assert!(text.contains("falcon approve 1"), "{text}");
     drop(server);
-    assert_eq!(snapshot(root.path()), before);
+    assert_eq!(snapshot(&root.path().join("site")), before);
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+    let pending = approvals(root.path());
+    assert!(pending.contains("1\tpublisher\tsite_publish"), "{pending}");
 }
 
+/// The model cannot approve itself: `confirmed = true` is refused.
 #[test]
-fn confirmed_without_account_says_what_is_missing() {
-    let (root, home) = root("");
-    let mut server = Server::start(root.path(), home.path());
-    let before = snapshot(root.path());
-
-    let (error, text) = server.publish(json!({"dir":"site","confirmed":true}));
-
-    assert!(error, "{text}");
-    assert!(text.contains("cloudflare_account"), "{text}");
-    assert!(text.contains("api_token_env"), "{text}");
-    assert!(text.contains("[sites]"), "{text}");
-    assert!(text.contains("nothing was published"), "{text}");
-    drop(server);
-    assert_eq!(snapshot(root.path()), before);
-    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
-}
-
-#[test]
-fn confirmed_with_account_still_uploads_nothing() {
+fn confirmed_from_the_model_is_refused() {
     let (root, home) = root(
         "[sites]\ncloudflare_account = 'example-account'\napi_token_env = 'FALCON_TEST_CF_TOKEN'\n",
     );
@@ -174,9 +188,90 @@ fn confirmed_with_account_still_uploads_nothing() {
     let (error, text) = server.publish(json!({"dir":"site","confirmed":true}));
 
     assert!(error, "{text}");
+    assert!(text.contains("confirmed is not accepted"), "{text}");
+    assert!(!text.contains("not implemented"), "{text}");
+}
+
+#[test]
+fn pending_denied_foreign_or_unknown_approvals_publish_nothing() {
+    let (root, home) = root("");
+    let mut server = Server::start(root.path(), home.path());
+    server.publish(json!({"dir":"site"}));
+
+    let (error, text) = server.publish(json!({"dir":"site","approval_id":1}));
+    assert!(error && text.contains("still waiting"), "{text}");
+
+    decide(root.path(), "deny", 1);
+    let (error, text) = server.publish(json!({"dir":"site","approval_id":1}));
+    assert!(error && text.contains("denied"), "{text}");
+
+    for id in [json!(2), json!("abc")] {
+        let (error, text) = server.publish(json!({"dir":"site","approval_id":id}));
+        assert!(error, "{text}");
+    }
+    // Another agent's approval does not count.
+    let mut other = Server::start_as(root.path(), home.path(), "intruso");
+    other.publish(json!({"dir":"site"}));
+    decide(root.path(), "approve", 2);
+    let (error, text) = server.publish(json!({"dir":"site","approval_id":2}));
+    assert!(
+        error && text.contains("no site_publish approval 2"),
+        "{text}"
+    );
+}
+
+#[test]
+fn approved_without_account_says_what_is_missing() {
+    let (root, home) = root("");
+    let mut server = Server::start(root.path(), home.path());
+    server.publish(json!({"dir":"site"}));
+    decide(root.path(), "approve", 1);
+    let before = snapshot(&root.path().join("site"));
+
+    let (error, text) = server.publish(json!({"dir":"site","approval_id":1}));
+
+    assert!(error, "{text}");
+    assert!(text.contains("cloudflare_account"), "{text}");
+    assert!(text.contains("api_token_env"), "{text}");
+    assert!(text.contains("[sites]"), "{text}");
+    assert!(text.contains("nothing was published"), "{text}");
+    drop(server);
+    assert_eq!(snapshot(&root.path().join("site")), before);
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn approved_with_account_still_uploads_nothing() {
+    let (root, home) = root(
+        "[sites]\ncloudflare_account = 'example-account'\napi_token_env = 'FALCON_TEST_CF_TOKEN'\n",
+    );
+    let mut server = Server::start(root.path(), home.path());
+    server.publish(json!({"dir":"site"}));
+    decide(root.path(), "approve", 1);
+
+    let (error, text) = server.publish(json!({"dir":"site","approval_id":1}));
+
+    assert!(error, "{text}");
     assert!(text.contains("not implemented"), "{text}");
     assert!(text.contains("nothing was published"), "{text}");
     assert!(!text.contains("not-a-real-token"), "{text}");
+}
+
+/// The yes covers the plan the user saw: a changed site needs a new approval.
+#[test]
+fn approval_does_not_cover_a_changed_site() {
+    let (root, home) = root(
+        "[sites]\ncloudflare_account = 'example-account'\napi_token_env = 'FALCON_TEST_CF_TOKEN'\n",
+    );
+    let mut server = Server::start(root.path(), home.path());
+    server.publish(json!({"dir":"site"}));
+    decide(root.path(), "approve", 1);
+    fs::write(root.path().join("site/extra.js"), "alert(1)").unwrap();
+
+    let (error, text) = server.publish(json!({"dir":"site","approval_id":1}));
+
+    assert!(error, "{text}");
+    assert!(text.contains("changed after approval 1"), "{text}");
 }
 
 #[test]
@@ -186,7 +281,9 @@ fn missing_token_variable_is_named() {
     );
     let mut server = Server::start(root.path(), home.path());
 
-    let (error, text) = server.publish(json!({"dir":"site","confirmed":true}));
+    server.publish(json!({"dir":"site"}));
+    decide(root.path(), "approve", 1);
+    let (error, text) = server.publish(json!({"dir":"site","approval_id":1}));
 
     assert!(error, "{text}");
     assert!(

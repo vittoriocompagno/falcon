@@ -78,6 +78,20 @@ max_delegations_per_task = 5   # at least 1; 5 when the section or key is missin
 
 State lives in the `delegations` table of the Falcon database: sender (the owner), recipient, brief, depth, the sender's task and the task that started the exchange, the specialist's task, status (`open`, `completed`, `failed`), reply, outcome and the wake-up task.
 
+## Approvals
+
+`ask_user(question)` is always listed. It records an approval request in the `approvals` table (agent, the session's task, kind, question, payload, status `pending`) and tells the model to end its turn. A request has no deadline: it stays pending across daemon restarts until the user answers from the terminal:
+
+```
+falcon approvals        # pending requests: id, agent, kind, time, question
+falcon approve <id>     # yes
+falcon deny <id>        # no
+```
+
+The answer is stored with `decided_by` (the terminal user, `$USER`), `decided_via` (`terminal`) and `decided_at` (UTC), and queues one wake-up task for the agent with the answer, in the same transaction. An approval is answered once. A delegated task that asked for an approval answers its lead only after the approval's wake-up.
+
+Other front ends call `approvals::decide(root, id, Decision, by, via)` and `approvals::pending(root)`; Telegram Yes/No buttons (ticket 17) are meant to use them with `via = "telegram"`.
+
 ## Adding a tool
 
 Add an entry to `TOOLS` in `crates/falcon/src/mcp.rs`: name, one-line summary, description, input schema and a call function `fn(&Context, &Value) -> Result<String, String>`. With `extra: true` the tool stays hidden until `tools_open` reveals it; the output cap applies to tools other than the bounded `output_read` reader.
@@ -98,7 +112,7 @@ With the `tables` feature the server offers three always-visible tools over shar
 
 The model never writes SQL: identifiers are validated and quoted, values are JSON strings, numbers, booleans or null bound as parameters. A table has at most 32 columns, a value at most 4,096 bytes and a row at most 16,384 bytes. `[tables]` in `falcon.toml` sets `max_tables` (default 100) and `max_rows` per table (default 10,000); unknown keys are refused.
 
-With the `sites` feature, `site_publish(dir, confirmed)` prepares the publication of a static site folder to Cloudflare Pages. `dir` is a relative folder inside the Falcon root; symlinks, hidden files and anything but static files (HTML, CSS, JS, JSON, images, fonts, media, `_headers`, `_redirects`) are refused, within `max_files` (default 1,000) and `max_bytes` (default 25 MiB) from `[sites]`. Without `confirmed = true` the tool returns the plan (files and bytes) and tells the model to get the user's yes with `ask_user` first. With `confirmed = true` it needs `cloudflare_account` and `api_token_env` in `[sites]` (and optionally `project`, defaulting to the folder name); the token is read only from the named environment variable, injected by keytwig. The upload itself is not implemented yet: the tool never sends anything and says so.
+With the `sites` feature, `site_publish(dir, approval_id)` prepares the publication of a static site folder to Cloudflare Pages. `dir` is a relative folder inside the Falcon root; symlinks, hidden files and anything but static files (HTML, CSS, JS, JSON, images, fonts, media, `_headers`, `_redirects`) are refused, within `max_files` (default 1,000) and `max_bytes` (default 25 MiB) from `[sites]`. Without `approval_id` the tool returns the plan (files and bytes) and records an approval request (see Approvals) bound to that folder, project and file list; the model ends its turn. With the id of a `site_publish` approval of the same agent that the user approved for the same plan, it goes on; a pending, denied, foreign or outdated approval (the files changed) publishes nothing, and `confirmed` from the model is refused. It then needs `cloudflare_account` and `api_token_env` in `[sites]` (and optionally `project`, defaulting to the folder name); the token is read only from the named environment variable, injected by keytwig. The upload itself is not implemented yet: the tool never sends anything and says so.
 
 ## Measurement
 

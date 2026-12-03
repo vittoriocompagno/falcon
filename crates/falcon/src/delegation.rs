@@ -110,7 +110,7 @@ pub(crate) fn on_task_finished(root: &Path, task_id: i64) -> Result<()> {
         "SELECT EXISTS(SELECT 1 FROM delegations WHERE origin_task = ?1 AND status = 'open')",
         [task_id],
         |r| r.get(0),
-    )?;
+    )? || awaiting_approval(&tx, task_id)?;
     for (id, reply) in open {
         match reply {
             Some(reply) => close(&tx, id, "completed", &reply)?,
@@ -127,6 +127,22 @@ pub(crate) fn on_task_finished(root: &Path, task_id: i64) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Whether task `task_id` asked the user for an approval that is still pending:
+/// its answer then comes from the approval's wake-up task.
+fn awaiting_approval(tx: &Transaction<'_>, task_id: i64) -> Result<bool> {
+    let has_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'approvals')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(has_table
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id = ?1 AND status = 'pending')",
+            [task_id],
+            |r| r.get(0),
+        )?)
 }
 
 /// Closes delegation `id` and queues the wake-up task for its sender.
