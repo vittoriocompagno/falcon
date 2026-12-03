@@ -32,6 +32,7 @@ pub(crate) fn run(
     }
     Ok(Response {
         text: fixture.response,
+        model: None,
         input: fixture.input,
         cache_read: fixture.cache_read,
         cache_write: fixture.cache_write,

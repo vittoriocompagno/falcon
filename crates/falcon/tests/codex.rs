@@ -1,0 +1,124 @@
+#![cfg(all(feature = "core", feature = "worker-codex", unix))]
+
+use rusqlite::Connection;
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use tempfile::tempdir;
+
+#[test]
+fn codex_app_server_provides_response_instructions_and_full_usage() {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Say BLUE").unwrap();
+    let server = root.path().join("server");
+    fs::write(&server, r##"#!/usr/bin/env python3
+import json,sys
+def read(): return json.loads(sys.stdin.readline())
+def send(x): print(json.dumps(x),flush=True)
+msg=read(); assert msg['method']=='initialize'; send({'id':msg['id'],'result':{}})
+msg=read(); assert msg['method']=='initialized'
+msg=read(); assert msg['method']=='thread/start'; assert msg['params']['developerInstructions']=='Say BLUE'
+send({'id':msg['id'],'result':{'thread':{'id':'thread1'},'model':'resolved-model'}})
+msg=read(); assert msg['method']=='turn/start'; assert msg['params']['input'][0]['text']=='hello'
+send({'id':msg['id'],'result':{'turn':{'id':'turn1'}}})
+send({'method':'item/completed','params':{'threadId':'thread1','turnId':'turn1','item':{'type':'agentMessage','text':'BLUE','phase':'final_answer'}}})
+for total in [40,100]:
+ send({'method':'thread/tokenUsage/updated','params':{'threadId':'thread1','turnId':'turn1','tokenUsage':{'total':{'inputTokens':total,'cachedInputTokens':20,'cacheWriteInputTokens':5,'outputTokens':7}}}})
+send({'method':'turn/completed','params':{'threadId':'thread1','turn':{'id':'turn1','status':'completed'}}})
+"##).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        format!(
+            "worker = 'codex'\nmodel = 'fixture'\ncommand = '{}'\n",
+            server.display()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "BLUE");
+    let db = Connection::open(root.path().join("falcon.db")).unwrap();
+    let usage: (i64, i64, i64, i64, String, String) = db
+        .query_row(
+            "SELECT input,cache_read,cache_write,output,worker,model FROM ledger",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        usage,
+        (100, 20, 5, 7, "codex".into(), "resolved-model".into())
+    );
+}
+
+#[test]
+fn codex_missing_usage_fails_without_inventing_ledger_tokens() {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    let server = root.path().join("server");
+    fs::write(&server, r##"#!/usr/bin/env python3
+import json,sys
+def read(): return json.loads(sys.stdin.readline())
+def send(x): print(json.dumps(x),flush=True)
+msg=read(); send({'id':msg['id'],'result':{}})
+read()
+msg=read(); send({'id':msg['id'],'result':{'thread':{'id':'t'},'model':'fixture'}})
+msg=read(); send({'id':msg['id'],'result':{'turn':{'id':'u'}}})
+send({'method':'item/completed','params':{'threadId':'t','turnId':'u','item':{'type':'agentMessage','text':'hello'}}})
+send({'method':'turn/completed','params':{'threadId':'t','turn':{'id':'u','status':'completed'}}})
+"##).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        format!(
+            "worker = 'codex'\nmodel = 'fixture'\ncommand = '{}'\n",
+            server.display()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("without token usage"));
+    let db = Connection::open(root.path().join("falcon.db")).unwrap();
+    let status: String = db
+        .query_row("SELECT status FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM ledger", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((status, count), ("failed".into(), 0));
+}

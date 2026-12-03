@@ -19,11 +19,13 @@ struct Config {
 struct Agent {
     worker: String,
     model: String,
-    response_file: PathBuf,
+    response_file: Option<PathBuf>,
+    command: Option<PathBuf>,
 }
 
 pub(crate) struct Response {
     pub text: String,
+    pub model: Option<String>,
     pub input: i64,
     pub cache_read: i64,
     pub cache_write: i64,
@@ -63,7 +65,7 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
         params![agent_name, prompt],
     )?;
     let task_id = db.last_insert_rowid();
-    let response = match invoke(&agent, &agent_dir, &instructions, prompt) {
+    let response = match invoke(&agent, root, &agent_dir, &instructions, prompt) {
         Ok(response) => response,
         Err(error) => {
             db.execute(
@@ -80,7 +82,7 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
             params![task_id, prompt, response.text],
         )?;
         let turn_id = tx.last_insert_rowid();
-        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![task_id, turn_id, agent_name, agent.worker, agent.model, response.input, response.cache_read, response.cache_write, response.output])?;
+        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![task_id, turn_id, agent_name, agent.worker, response.model.as_deref().unwrap_or(&agent.model), response.input, response.cache_read, response.cache_write, response.output])?;
         tx.execute(
             "UPDATE tasks SET status = 'completed' WHERE id = ?1",
             [task_id],
@@ -98,12 +100,38 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
     Ok(response.text)
 }
 
-fn invoke(agent: &Agent, dir: &Path, instructions: &str, prompt: &str) -> Result<Response> {
+fn invoke(
+    agent: &Agent,
+    root: &Path,
+    dir: &Path,
+    instructions: &str,
+    prompt: &str,
+) -> Result<Response> {
     #[cfg(feature = "worker-fake")]
     if agent.worker == "fake" {
-        return crate::worker_fake::run(&dir.join(&agent.response_file), instructions, prompt);
+        let file = agent
+            .response_file
+            .as_ref()
+            .ok_or("fake worker requires response_file")?;
+        return crate::worker_fake::run(&dir.join(file), instructions, prompt);
     }
-    #[cfg(not(feature = "worker-fake"))]
-    let _ = (dir, instructions, prompt, &agent.response_file);
+    #[cfg(feature = "worker-codex")]
+    if agent.worker == "codex" {
+        return crate::worker_codex::run(
+            agent.command.as_deref(),
+            root,
+            &agent.model,
+            instructions,
+            prompt,
+        );
+    }
+    let _ = (
+        root,
+        dir,
+        instructions,
+        prompt,
+        &agent.response_file,
+        &agent.command,
+    );
     Err(format!("worker unavailable: {}", agent.worker).into())
 }
