@@ -14,7 +14,7 @@ worker-claude = ["core", "dep:serde_json"]
 worker-codex = ["core", "dep:serde_json"]
 worker-agy = ["core", "dep:serde_json"]
 mcp = ["core", "dep:serde_json"]
-worker-loop = []
+worker-loop = ["core", "dep:serde_json", "dep:reqwest"]
 telegram = []
 browser = []
 websearch = []
@@ -28,6 +28,7 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 toml = { version = "1.1", optional = true }
 serde_json = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 
 [dev-dependencies]
 rusqlite = { version = "0.40.2", features = ["bundled"] }

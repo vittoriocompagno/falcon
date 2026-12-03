@@ -109,6 +109,13 @@ pub(crate) fn status(root: &Path) -> Result<String> {
     for (name, error) in crate::core::invalid_agents(root)? {
         writeln!(out, "agent {name} invalid: {error}")?;
     }
+    #[cfg(feature = "worker-loop")]
+    for (name, model) in crate::worker_loop::idle_compaction(root)? {
+        writeln!(
+            out,
+            "agent {name} idle compaction on: summaries are paid requests to loop/{model}"
+        )?;
+    }
     Ok(out)
 }
 
@@ -126,8 +133,26 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
         return Err("max_attempts must be at least 1".into());
     }
     let (mut db, path) = database(root)?;
+    #[cfg(feature = "worker-loop")]
+    for (name, model) in crate::worker_loop::idle_compaction(root)? {
+        eprintln!(
+            "falcon: idle compaction enabled for agent {name}: idle sessions are summarized by paid requests to loop/{model}"
+        );
+    }
     crate::routines::start(root, &path)?;
+    #[cfg(feature = "worker-loop")]
+    let mut next_compaction = std::time::Instant::now();
     loop {
+        #[cfg(feature = "worker-loop")]
+        if std::time::Instant::now() >= next_compaction {
+            let compact_root = root.to_path_buf();
+            thread::spawn(move || {
+                if let Err(error) = crate::worker_loop::compact(&compact_root) {
+                    eprintln!("falcon: idle compaction: {error}");
+                }
+            });
+            next_compaction = std::time::Instant::now() + Duration::from_secs(60);
+        }
         let pending: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE status='queued' OR (status='running' AND lease_owner IS NOT NULL AND lease_until <= unixepoch()))", [], |r|r.get(0))?;
         if !pending {
             thread::sleep(Duration::from_millis(500));
