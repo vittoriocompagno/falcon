@@ -44,7 +44,9 @@ struct Config {
 /// What a tool call sees.
 struct Context {
     skills: Option<PathBuf>,
+    output_root: PathBuf,
     output_dir: PathBuf,
+    cap_bytes: usize,
 }
 
 /// A tool result: text for the model, or an error message shown as a tool error.
@@ -110,14 +112,29 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     crate::core::single_component(agent)?;
     let root = root.canonicalize()?;
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
-    clean_old_outputs(&root.join(OUTPUT_DIR));
+    let output_root = root.join(OUTPUT_DIR);
+    let agent_dir: String = agent
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let output_dir = output_root.join(agent_dir);
+    clean_old_outputs(&output_root);
+    if fs::symlink_metadata(&output_root).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        clean_old_outputs(&output_dir);
+    }
     let mut server = Server {
         context: Context {
             skills: config.skills_dir.map(|dir| resolve(&root, &dir)),
-            output_dir: root.join(OUTPUT_DIR),
+            output_root: output_root.clone(),
+            output_dir: output_dir.clone(),
+            cap_bytes: config
+                .mcp_output_cap_tokens
+                .unwrap_or(DEFAULT_OUTPUT_CAP_TOKENS)
+                .saturating_mul(BYTES_PER_TOKEN),
         },
         output: Output {
-            dir: root.join(OUTPUT_DIR),
+            dir: output_dir,
             agent: agent.clone(),
             owned: RefCell::new(Vec::new()),
             cap_bytes: config
@@ -358,10 +375,34 @@ impl Output {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+                let parent = self
+                    .dir
+                    .parent()
+                    .ok_or_else(|| io::Error::other("output root missing"))?;
                 fs::DirBuilder::new()
-                    .recursive(true)
                     .mode(0o700)
-                    .create(&self.dir)?;
+                    .create(parent)
+                    .or_else(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            Ok(())
+                        } else {
+                            Err(e)
+                        }
+                    })?;
+                if fs::symlink_metadata(parent)?.file_type().is_symlink() {
+                    return Err(io::Error::other("output root is a symlink"));
+                }
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&self.dir)
+                    .or_else(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            Ok(())
+                        } else {
+                            Err(e)
+                        }
+                    })?;
                 if fs::symlink_metadata(&self.dir)?.file_type().is_symlink() {
                     return Err(io::Error::other("output directory is a symlink"));
                 }
@@ -476,6 +517,11 @@ fn output_read(context: &Context, arguments: &Value) -> Outcome {
     ) {
         return Err("invalid output id".into());
     }
+    let root_meta = fs::symlink_metadata(&context.output_root)
+        .map_err(|e| format!("output directory unavailable: {e}"))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err("invalid output directory".into());
+    }
     let dir_meta = fs::symlink_metadata(&context.output_dir)
         .map_err(|e| format!("output directory unavailable: {e}"))?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
@@ -484,7 +530,8 @@ fn output_read(context: &Context, arguments: &Value) -> Outcome {
     let offset = arguments["offset"]
         .as_u64()
         .ok_or("offset must be a non-negative integer")?;
-    let path = inside(&context.output_dir, id)?;
+    let path = inside(&context.output_dir, id)
+        .map_err(|_| format!("not a path inside the output folder: {id}"))?;
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -501,7 +548,7 @@ fn output_read(context: &Context, arguments: &Value) -> Outcome {
     }
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| e.to_string())?;
-    let mut bytes = vec![0; ((size - offset).min(30_000)) as usize];
+    let mut bytes = vec![0; ((size - offset).min(30_000).min(context.cap_bytes as u64)) as usize];
     file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
     let text = match std::str::from_utf8(&bytes) {
         Ok(text) => text,
@@ -515,8 +562,14 @@ fn output_read(context: &Context, arguments: &Value) -> Outcome {
         let next = offset + end as u64;
         let result =
             json!({"content": &text[..end], "next_offset": next, "eof": next == size}).to_string();
-        if result.len() <= 32_000 {
+        if result.len() <= context.cap_bytes.min(32_000) {
+            if end == 0 && offset < size {
+                return Err("output cap too small for next character".into());
+            }
             return Ok(result);
+        }
+        if end == 0 {
+            return Err("output cap too small for response".into());
         }
         end /= 2;
         while !text.is_char_boundary(end) {

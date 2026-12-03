@@ -258,7 +258,7 @@ fn claude_failure_keeps_bounded_stderr_in_error() {
     assert!(stderr.len() < 4096, "stderr not bounded: {}", stderr.len());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn claude_fixture(script: &str, timeout: u64) -> tempfile::TempDir {
     let root = tempdir().unwrap();
     let agent = root.path().join("agents/tester");
@@ -280,7 +280,7 @@ fn claude_fixture(script: &str, timeout: u64) -> tempfile::TempDir {
     root
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn run_with_limit(
     root: &std::path::Path,
     limit: std::time::Duration,
@@ -332,18 +332,18 @@ fn run_with_limit(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn kill_pidfile(root: &std::path::Path) {
     if let Ok(pid) = fs::read_to_string(root.join("escaped.pid")) {
         let _ = Command::new("kill").args(["-9", pid.trim()]).status();
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn timeout_holds_when_a_descendant_leaves_the_group_with_output_open() {
     let root = claude_fixture(
-        "#!/bin/sh\ncat >/dev/null\nsetsid sleep 60 &\necho $! > escaped.pid\nsleep 60\n",
+        "#!/bin/sh\ncat >/dev/null\npython3 -c 'import os,time; os.setsid(); open(\"escaped.pid\",\"w\").write(str(os.getpid())); time.sleep(60)' &\nwhile [ ! -s escaped.pid ]; do sleep 0.02; done\nsleep 60\n",
         1,
     );
     let out = run_with_limit(root.path(), std::time::Duration::from_secs(8));
@@ -357,14 +357,14 @@ fn timeout_holds_when_a_descendant_leaves_the_group_with_output_open() {
     assert_eq!(status, "failed");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn finished_turn_is_not_held_by_a_descendant_that_keeps_output_open() {
     let root = claude_fixture(
         r##"#!/bin/sh
 cat >/dev/null
-setsid sleep 60 &
-echo $! > escaped.pid
+python3 -c 'import os,time; os.setsid(); open("escaped.pid","w").write(str(os.getpid())); time.sleep(60)' &
+while [ ! -s escaped.pid ]; do sleep 0.02; done
 printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}'
 "##,
         30,
@@ -380,7 +380,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn group_members_left_after_a_normal_exit_are_stopped() {
     let root = claude_fixture(
@@ -402,8 +402,15 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     let mut alive = true;
     while alive && std::time::Instant::now() < deadline {
-        alive = fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
-            .map(|s| s.split_whitespace().nth(2) != Some("Z"))
+        alive = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .map(|out| {
+                out.status.success()
+                    && !String::from_utf8_lossy(&out.stdout)
+                        .trim_start()
+                        .starts_with('Z')
+            })
             .unwrap_or(false);
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -411,7 +418,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input
     assert!(!alive, "worker group member survived a finished turn");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn inherited_ignored_sigchld_does_not_hang_run() {
     use std::{

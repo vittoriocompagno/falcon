@@ -21,15 +21,19 @@ struct Server {
 
 impl Server {
     fn start(root: &Path) -> Server {
-        Server::start_with_env(root, &[])
+        Server::start_for(root, "tester", &[])
     }
 
     fn start_with_env(root: &Path, env: &[(&str, &Path)]) -> Server {
+        Server::start_for(root, "tester", env)
+    }
+
+    fn start_for(root: &Path, agent: &str, env: &[(&str, &Path)]) -> Server {
         let mut command = Command::new(env!("CARGO_BIN_EXE_falcon"));
         command
             .args(["__mcp", "--root"])
             .arg(root)
-            .args(["--agent", "tester"])
+            .args(["--agent", agent])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         for (key, value) in env {
@@ -563,4 +567,73 @@ fn output_read_rejects_output_directory_symlink() {
     let reply = server.call("output_read", json!({"id":"secret.txt","offset":0}));
     assert_eq!(reply["result"]["isError"], true);
     assert!(!text(&reply).contains("SECRET-OUTSIDE"));
+}
+
+#[test]
+fn output_read_respects_configured_token_cap() {
+    let (root, skills) = root_with_skills("mcp_output_cap_tokens = 1000\n");
+    skill(skills.path(), "long", "Long.", &"x".repeat(40_000));
+    let mut server = Server::start(root.path());
+    let output = text(&server.call("skill_load", json!({"name":"long"})));
+    let id = Path::new(
+        output
+            .split("Full output saved to: ")
+            .nth(1)
+            .unwrap()
+            .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_str()
+    .unwrap();
+    server.call("tools_open", json!({"name":"output_read"}));
+    server.receive();
+    let reply = text(&server.call("output_read", json!({"id":id,"offset":0})));
+    assert!(
+        reply.len() <= 4000,
+        "chunk size {} exceeds configured cap",
+        reply.len()
+    );
+}
+
+#[test]
+fn output_read_cannot_read_another_agents_output() {
+    let (root, skills) = root_with_skills("");
+    skill(skills.path(), "long", "Long.", &"x".repeat(40_000));
+    let mut alice = Server::start_for(root.path(), "alice", &[]);
+    let output = text(&alice.call("skill_load", json!({"name":"long"})));
+    let id = Path::new(
+        output
+            .split("Full output saved to: ")
+            .nth(1)
+            .unwrap()
+            .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_str()
+    .unwrap();
+    let mut bob = Server::start_for(root.path(), "bob", &[]);
+    bob.call("tools_open", json!({"name":"output_read"}));
+    bob.receive();
+    let reply = bob.call("output_read", json!({"id":id,"offset":0}));
+    assert_eq!(
+        reply["result"]["isError"], true,
+        "cross-agent output exposed: {reply}"
+    );
+}
+
+#[test]
+fn output_read_errors_name_output_directory() {
+    let (root, skills) = root_with_skills("");
+    skill(skills.path(), "long", "Long.", &"x".repeat(40_000));
+    let mut server = Server::start(root.path());
+    server.call("skill_load", json!({"name":"long"}));
+    server.call("tools_open", json!({"name":"output_read"}));
+    server.receive();
+    let reply = text(&server.call("output_read", json!({"id":"missing.txt","offset":0})));
+    assert!(
+        reply.contains("output") && !reply.contains("skills folder"),
+        "{reply}"
+    );
 }

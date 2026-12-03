@@ -117,24 +117,41 @@ pub(crate) fn single_component(agent_name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_agents(root: &Path) -> Result<()> {
+pub(crate) fn validate_agent(root: &Path, name: &str) -> Result<()> {
+    single_component(name)?;
+    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    if config.mcp && !cfg!(feature = "mcp") {
+        return Err("mcp = true requires a Falcon built with the mcp feature".into());
+    }
+    let path = root.join(&config.agents_dir).join(name).join("agent.toml");
+    let agent: Agent = toml::from_str(&fs::read_to_string(path)?)?;
+    agent.validate()?;
+    validate_mcp(&agent, config.mcp)?;
+    Ok(())
+}
+
+pub(crate) fn invalid_agents(root: &Path) -> Result<Vec<(String, String)>> {
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
     if config.mcp && !cfg!(feature = "mcp") {
         return Err("mcp = true requires a Falcon built with the mcp feature".into());
     }
     let agents_dir = root.join(&config.agents_dir);
     if !agents_dir.exists() {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let mut invalid = Vec::new();
     for entry in fs::read_dir(agents_dir)? {
-        let path = entry?.path().join("agent.toml");
-        if path.is_file() {
-            let agent: Agent = toml::from_str(&fs::read_to_string(path)?)?;
-            agent.validate()?;
-            validate_mcp(&agent, config.mcp)?;
+        let entry = entry?;
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Err(error) = validate_agent(root, &name) {
+            invalid.push((name, error.to_string()));
         }
     }
-    Ok(())
+    invalid.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(invalid)
 }
 
 pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Chain {

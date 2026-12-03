@@ -118,28 +118,11 @@ fn explicit_mcp_opt_out_is_recorded_and_visible() {
 }
 
 #[test]
-fn daemon_rejects_unsupported_mcp_fallback_at_startup() {
-    use std::{
-        thread,
-        time::{Duration, Instant},
-    };
+fn unsupported_mcp_fallback_is_excluded_and_listed_in_status() {
     let root = fixture("worker='agy'\nmodel='default'");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_falcon"))
-        .current_dir(root.path())
-        .arg("daemon")
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(!status.success());
-            break;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("daemon accepted unsupported MCP fallback");
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    let out = run(root.path(), &["enqueue", "--agent", "tester", "hi"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not support mcp"));
+    let status = run(root.path(), &["status"]);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("does not support mcp"));
 }

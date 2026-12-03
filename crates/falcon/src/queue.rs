@@ -53,6 +53,7 @@ fn database(root: &Path) -> Result<(Connection, PathBuf)> {
 }
 
 pub(crate) fn enqueue(root: &Path, agent: &str, prompt: &str) -> Result<i64> {
+    crate::core::validate_agent(root, agent)?;
     let mut parts = Path::new(agent).components();
     if !matches!(parts.next(), Some(std::path::Component::Normal(_))) || parts.next().is_some() {
         return Err("invalid agent name".into());
@@ -105,11 +106,17 @@ pub(crate) fn status(root: &Path) -> Result<String> {
             "{id}\t{agent}\t{state}\t{attempts}\t{worker}\t{failover}\t{overage}"
         )?;
     }
+    for (name, error) in crate::core::invalid_agents(root)? {
+        writeln!(out, "agent {name} invalid: {error}")?;
+    }
     Ok(out)
 }
 
 pub(crate) fn daemon(root: &Path) -> Result<()> {
-    crate::core::validate_agents(root)?;
+    let invalid = crate::core::invalid_agents(root)?;
+    for (name, error) in invalid {
+        eprintln!("agent {name} invalid: {error}");
+    }
     let config: QueueConfig = toml::from_str(&std::fs::read_to_string(root.join("falcon.toml"))?)?;
     let lease = config.lease_seconds;
     if !(1..=3600).contains(&lease) {
