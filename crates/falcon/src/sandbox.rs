@@ -56,17 +56,92 @@ const PROTECTED_HOME: &[&str] = &[
     ".git-credentials",
 ];
 
-/// State each worker CLI keeps in the home directory and must read and write:
-/// its configuration, its sign-in (refreshed tokens are written back) and its
-/// session files.
-fn cli_state(worker: &str) -> &'static [&'static str] {
+/// State each worker CLI keeps in the home directory, relative to it: what it
+/// reads (configuration, settings, hooks, commands: read-only, so a worker
+/// cannot leave something the CLI runs later outside the sandbox), and the
+/// entries it must write (sign-in files that refreshed tokens are written back
+/// to, sessions, logs and caches). A trailing `*` matches every existing entry
+/// with that prefix; entries that do not exist are skipped.
+fn cli_state(worker: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match worker {
-        "claude" => &[".claude", ".claude.json"],
-        "codex" => &[".codex"],
-        "agy" => &[".gemini"],
-        _ => &[],
+        "claude" => (
+            &[".claude", ".claude.json"],
+            &[
+                ".claude/.credentials.json",
+                ".claude/.credentials.lock",
+                ".claude/projects",
+                ".claude/sessions",
+                ".claude/session-env",
+                ".claude/shell-snapshots",
+                ".claude/todos",
+                ".claude/statsig",
+                ".claude/file-history",
+                ".claude/history.jsonl",
+                ".claude/debug",
+                ".claude/tasks",
+                ".claude/telemetry",
+                ".claude/cache",
+                ".claude/plans",
+                ".claude/paste-cache",
+                ".claude/ide",
+                ".claude/mcp-needs-auth-cache.json",
+                ".claude/stats-cache.json",
+                ".claude/.last-cleanup",
+            ],
+        ),
+        // Codex replaces its state files by renaming inside ~/.codex, so the
+        // directory itself must be writable; its configuration, hooks, rules,
+        // skills and plugins are mounted read-only on top (Bubblewrap only:
+        // Landlock cannot take write access back inside a writable directory).
+        "codex" => (
+            &[
+                ".codex/config*",
+                ".codex/hooks*",
+                ".codex/AGENTS*",
+                ".codex/requirements*",
+                ".codex/managed_config*",
+                ".codex/rules",
+                ".codex/skills",
+                ".codex/plugins",
+                ".codex/packages",
+                ".codex/prompts",
+                ".codex/agents",
+                ".codex/.hook-trust",
+            ],
+            &[".codex"],
+        ),
+        _ => (&[], &[]),
     }
 }
+
+/// The existing entries `pattern` (relative to `home`, `*` only at the end) names.
+fn expand(home: &Path, pattern: &str) -> Vec<PathBuf> {
+    let Some(prefix) = pattern.strip_suffix('*') else {
+        let path = home.join(pattern);
+        return if path.exists() {
+            vec![path]
+        } else {
+            Vec::new()
+        };
+    };
+    let full = home.join(prefix);
+    let (Some(dir), Some(start)) = (full.parent(), full.file_name()) else {
+        return Vec::new();
+    };
+    let start = start.to_string_lossy().into_owned();
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&start))
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Default working directory of sandboxed workers, inside the Falcon root.
+const DEFAULT_WORKDIR: &str = "work";
 
 /// `[sandbox]` in `falcon.toml`.
 #[derive(Deserialize, Default)]
@@ -74,6 +149,11 @@ fn cli_state(worker: &str) -> &'static [&'static str] {
 struct Settings {
     #[serde(default)]
     mode: Option<String>,
+    /// The only directory a sandboxed worker writes and starts in; relative
+    /// paths are inside the Falcon root ("work" by default). It may not contain
+    /// the root, its configuration, database or agents.
+    #[serde(default)]
+    workdir: Option<PathBuf>,
     /// Extra read-only paths.
     #[serde(default)]
     read: Vec<PathBuf>,
@@ -86,16 +166,44 @@ struct Settings {
 struct File {
     #[serde(default)]
     sandbox: Option<Settings>,
-    skills_dir: Option<PathBuf>,
+    database: Option<PathBuf>,
     agents_dir: Option<PathBuf>,
+    /// Sections whose secrets only Falcon's MCP server may hold.
+    websearch: Option<toml::Value>,
+    sites: Option<toml::Value>,
+}
+
+/// Environment variables that carry secrets for Falcon's tools (the Tavily key,
+/// the Cloudflare token): the MCP server runs outside the sandbox and keeps
+/// them, the worker never gets them.
+fn tool_secrets(file: &File) -> Vec<String> {
+    let named = |section: &Option<toml::Value>, key: &str| {
+        section
+            .as_ref()
+            .and_then(|s| s.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    };
+    let mut names = vec![
+        named(&file.websearch, "tavily_api_key_env")
+            .unwrap_or_else(|| "FALCON_TAVILY_API_KEY".into()),
+    ];
+    names.extend(named(&file.sites, "api_token_env"));
+    names
 }
 
 /// What a sandboxed worker may touch. Every path is absolute and canonical.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Policy {
     pub backend: Backend,
-    /// The Falcon root: readable and writable, and the default directory.
+    /// The working directory: the only writable place besides the CLI's own
+    /// state, and where the worker starts.
     pub workspace: PathBuf,
+    /// The Falcon root: configuration, database and agents. Not mounted
+    /// (Linux) or not readable (macOS), apart from the working directory.
+    pub root: PathBuf,
+    /// Environment variables removed from the worker.
+    pub strip_env: Vec<String>,
     pub home: Option<PathBuf>,
     pub read: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
@@ -195,6 +303,24 @@ fn protected(home: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `program` as an absolute, canonical path: as given when it has a slash,
+/// otherwise the first match on `PATH`.
+fn find_program(program: &str) -> Result<PathBuf> {
+    let found = if program.contains('/') {
+        Some(PathBuf::from(program))
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(program))
+            .find(|path| {
+                use std::os::unix::fs::PermissionsExt;
+                path.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+    };
+    let found = found.ok_or_else(|| format!("worker executable not found: {program}"))?;
+    Ok(found.canonicalize()?)
+}
+
 fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
@@ -204,9 +330,9 @@ impl Policy {
     /// with `[sandbox] mode = "off"`.
     pub(crate) fn for_worker(root: &Path, worker: &str) -> Result<Option<Self>> {
         let text = std::fs::read_to_string(root.join("falcon.toml"))?;
-        let file: File = toml::from_str(&text)
+        let mut file: File = toml::from_str(&text)
             .map_err(|e| format!("invalid [sandbox] section in falcon.toml: {}", e.message()))?;
-        let settings = file.sandbox.unwrap_or_default();
+        let settings = file.sandbox.take().unwrap_or_default();
         let mode = settings.mode.as_deref().unwrap_or("auto");
         // agy reads its sign-in from the desktop keyring over the D-Bus session
         // bus. Exposing that bus would expose every secret in the keyring and
@@ -261,16 +387,51 @@ impl Policy {
                     .map(|p| home.join(p))
                     .filter(|p| p.exists()),
             );
-            write.extend(cli_state(worker).iter().map(|p| home.join(p)));
+            let (state, writable) = cli_state(worker);
+            read.extend(state.iter().flat_map(|p| expand(home, p)));
+            write.extend(writable.iter().flat_map(|p| expand(home, p)));
         }
-        // Falcon itself: the MCP server and the supervisor run from here.
+        // Falcon itself: the MCP relay and the supervisor run from here.
         if let Some(dir) = std::env::current_exe()?.canonicalize()?.parent() {
             read.push(dir.to_path_buf());
         }
-        read.extend(file.skills_dir.as_deref().map(resolve));
-        read.extend(file.agents_dir.as_deref().map(resolve));
         read.extend(settings.read.iter().map(|p| resolve(p)));
         write.extend(settings.write.iter().map(|p| resolve(p)));
+
+        // The working directory, never the root: whatever Falcon reads as
+        // configuration or instructions, or runs, stays out of the worker's reach.
+        let workdir = resolve(
+            settings
+                .workdir
+                .as_deref()
+                .unwrap_or(Path::new(DEFAULT_WORKDIR)),
+        );
+        std::fs::create_dir_all(&workdir)
+            .map_err(|e| format!("sandbox workdir {}: {e}", workdir.display()))?;
+        let workdir = workdir.canonicalize()?;
+        let mut falcon_state = vec![root.clone(), root.join("falcon.toml")];
+        falcon_state.push(resolve(
+            file.database.as_deref().unwrap_or(Path::new("falcon.db")),
+        ));
+        falcon_state.extend(file.agents_dir.as_deref().map(resolve));
+        if let Some(inside) = falcon_state.iter().find(|p| p.starts_with(&workdir)) {
+            return Err(format!(
+                "sandbox workdir {} contains {}: Falcon's configuration, database and agents must stay outside it",
+                workdir.display(),
+                inside.display()
+            )
+            .into());
+        }
+        for path in &write {
+            if let Some(inside) = falcon_state[1..].iter().find(|p| overlaps(path, p)) {
+                return Err(format!(
+                    "sandbox write path {} overlaps Falcon's {}",
+                    path.display(),
+                    inside.display()
+                )
+                .into());
+            }
+        }
 
         let deny = protected(home.as_deref());
         if let Some(home) = &home
@@ -282,7 +443,16 @@ impl Policy {
             )
             .into());
         }
-        for path in std::iter::once(&root).chain(&read).chain(&write) {
+        if let Some(home) = &home
+            && home.starts_with(&workdir)
+        {
+            return Err(format!(
+                "sandbox workdir {} contains the home directory",
+                workdir.display()
+            )
+            .into());
+        }
+        for path in std::iter::once(&workdir).chain(&read).chain(&write) {
             if let Some(blocked) = deny.iter().find(|d| overlaps(path, d)) {
                 return Err(format!(
                     "sandbox path {} overlaps protected {}",
@@ -296,10 +466,26 @@ impl Policy {
             list.sort();
             list.dedup();
         }
+        // Landlock only adds rights: a read-only path inside a writable one
+        // would stay writable, so that policy needs Bubblewrap.
+        if backend == Backend::Landlock
+            && let Some((inner, outer)) = read
+                .iter()
+                .find_map(|r| write.iter().find(|w| r.starts_with(w)).map(|w| (r, w)))
+        {
+            return Err(format!(
+                "sandbox landlock cannot keep {} read-only inside the writable {}: the {worker} worker needs Bubblewrap (install bubblewrap, or set [sandbox] mode = \"auto\")",
+                inner.display(),
+                outer.display()
+            )
+            .into());
+        }
         let existing_deny = deny.into_iter().filter(|p| p.exists()).collect();
         Ok(Some(Policy {
             backend,
-            workspace: root,
+            workspace: workdir,
+            root,
+            strip_env: tool_secrets(&file),
             home,
             read,
             write,
@@ -319,6 +505,10 @@ impl Policy {
             Ok(())
         };
         line("workspace", &self.workspace)?;
+        line("root", &self.root)?;
+        for name in &self.strip_env {
+            line("env", Path::new(name))?;
+        }
         if let Some(home) = &self.home {
             line("home", home)?;
         }
@@ -340,6 +530,8 @@ impl Policy {
         let mut policy = Policy {
             backend: Backend::Landlock,
             workspace: PathBuf::new(),
+            root: PathBuf::new(),
+            strip_env: Vec::new(),
             home: None,
             read: Vec::new(),
             write: Vec::new(),
@@ -350,6 +542,8 @@ impl Policy {
             match key {
                 "backend" => backend = Backend::parse(value)?,
                 "workspace" => workspace = Some(PathBuf::from(value)),
+                "root" => policy.root = PathBuf::from(value),
+                "env" => policy.strip_env.push(value.to_owned()),
                 "home" => policy.home = Some(PathBuf::from(value)),
                 "read" => policy.read.push(PathBuf::from(value)),
                 "write" => policy.write.push(PathBuf::from(value)),
@@ -377,28 +571,43 @@ impl Policy {
             .and_then(|d| d.canonicalize().ok())
             .filter(|d| d.starts_with(&self.workspace))
             .unwrap_or_else(|| self.workspace.clone());
+        // The program as found on the host, readable inside even when it lives
+        // somewhere the sandbox does not show (such as the Falcon root).
+        let resolved = find_program(program)?;
+        let mut this = self.clone();
+        if !this
+            .read
+            .iter()
+            .chain(&this.write)
+            .any(|p| resolved.starts_with(p))
+        {
+            this.read.push(resolved.clone());
+        }
+        let program = resolved.as_os_str();
+        let this = &this;
         match self.backend {
             #[cfg(target_os = "linux")]
             Backend::Bubblewrap => {
                 let mut command = Command::new("bwrap");
                 command
-                    .args(linux::bubblewrap_args(self, &cwd))
+                    .args(linux::bubblewrap_args(this, &cwd))
                     .arg("--")
                     .arg(program)
                     .args(args);
+                let keep = linux::scopes_only(&mut command)?;
                 Ok(Prepared {
                     command,
                     temp: None,
-                    keep: None,
+                    keep,
                 })
             }
             #[cfg(target_os = "linux")]
             Backend::Landlock => {
-                let temp = self.temp_dir();
+                let temp = this.temp_dir();
                 std::fs::create_dir_all(&temp)?;
                 let mut command = Command::new(program);
                 command.args(args).current_dir(&cwd).env("TMPDIR", &temp);
-                let ruleset = linux::landlock(&mut command, self, &temp)?;
+                let ruleset = linux::landlock(&mut command, this, &temp)?;
                 Ok(Prepared {
                     command,
                     temp: Some(temp),
@@ -407,13 +616,13 @@ impl Policy {
             }
             #[cfg(target_os = "macos")]
             Backend::Seatbelt => {
-                let temp = self.temp_dir();
+                let temp = this.temp_dir();
                 std::fs::create_dir_all(&temp)?;
                 let temp = temp.canonicalize()?;
                 let mut command = Command::new(macos::SANDBOX_EXEC);
                 command
                     .arg("-p")
-                    .arg(macos::profile(self, &temp))
+                    .arg(macos::profile(this, &temp))
                     .arg(program)
                     .args(args)
                     .current_dir(&cwd)
@@ -492,6 +701,8 @@ mod linux {
     pub(super) fn bubblewrap_args(policy: &Policy, cwd: &Path) -> Vec<OsString> {
         let mut args: Vec<OsString> = [
             "--die-with-parent",
+            // A new session: no TIOCSTI keystroke injection into the terminal.
+            "--new-session",
             "--unshare-pid",
             "--unshare-ipc",
             "--unshare-uts",
@@ -534,6 +745,13 @@ mod linux {
             .chain(policy.write.iter().map(|p| (p.as_path(), "--bind-try")))
             .chain(std::iter::once((policy.workspace.as_path(), "--bind")))
             .collect();
+        // A symlink inside a writable directory cannot be a mount point; the
+        // file it points to stays out of reach unless mounted on its own.
+        mounts.retain(|(path, flag)| {
+            !(*flag == "--ro-bind-try"
+                && path.is_symlink()
+                && policy.write.iter().any(|w| path.starts_with(w)))
+        });
         mounts.sort_by_key(|(path, _)| path.components().count());
         for (path, flag) in mounts {
             push(&[flag.as_ref(), path.as_os_str(), path.as_os_str()]);
@@ -562,6 +780,71 @@ mod linux {
     #[repr(C)]
     struct RulesetAttr {
         handled_access_fs: u64,
+        handled_access_net: u64,
+        scoped: u64,
+    }
+
+    /// Landlock scopes (ABI 6): no connection to abstract Unix sockets and no
+    /// signals to processes outside the sandbox.
+    const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+    const SCOPE_SIGNAL: u64 = 1 << 1;
+    pub(super) const SCOPE_ABI: i64 = 6;
+
+    /// Creates a ruleset from `attr`.
+    fn create_ruleset(attr: &RulesetAttr) -> Result<OwnedFd> {
+        // SAFETY: `attr` is a valid ruleset attribute of the given size.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                attr as *const RulesetAttr,
+                std::mem::size_of::<RulesetAttr>(),
+                0u32,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "landlock_create_ruleset: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        // SAFETY: the syscall returned a new descriptor (close-on-exec).
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    }
+
+    /// Makes the process `command` starts enter `ruleset` before `exec`.
+    fn enter_before_exec(command: &mut Command, ruleset: &OwnedFd) {
+        let ruleset_fd = ruleset.as_raw_fd();
+        // SAFETY: only async-signal-safe syscalls run between fork and exec; the
+        // ruleset descriptor stays open in the parent until spawn returns.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// Under Bubblewrap: the Landlock scopes alone, so the worker cannot reach
+    /// the host's abstract Unix sockets (such as X11's). `None` when the kernel
+    /// has no scopes (Landlock ABI below 6).
+    pub(super) fn scopes_only(command: &mut Command) -> Result<Option<OwnedFd>> {
+        if landlock_abi().is_ok_and(|abi| abi >= SCOPE_ABI) {
+            let ruleset = create_ruleset(&RulesetAttr {
+                handled_access_fs: 0,
+                handled_access_net: 0,
+                scoped: SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL,
+            })?;
+            enter_before_exec(command, &ruleset);
+            Ok(Some(ruleset))
+        } else {
+            Ok(None)
+        }
     }
 
     #[repr(C, packed)]
@@ -621,27 +904,11 @@ mod linux {
             .into());
         }
         handled |= RESOLVE_UNIX;
-        let attr = RulesetAttr {
+        let ruleset = create_ruleset(&RulesetAttr {
             handled_access_fs: handled,
-        };
-        // SAFETY: `attr` is a valid ruleset attribute of the given size.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                &attr as *const RulesetAttr,
-                std::mem::size_of::<RulesetAttr>(),
-                0u32,
-            )
-        };
-        if fd < 0 {
-            return Err(format!(
-                "landlock_create_ruleset: {}",
-                std::io::Error::last_os_error()
-            )
-            .into());
-        }
-        // SAFETY: the syscall returned a new descriptor (close-on-exec).
-        let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            handled_access_net: 0,
+            scoped: SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL,
+        })?;
         // Read-only paths get no RESOLVE_UNIX: sockets are reachable only inside the
         // workspace, the private temp directory and the writable paths.
         let read = EXECUTE | READ_FILE | READ_DIR;
@@ -697,20 +964,7 @@ mod linux {
                 .into());
             }
         }
-        let ruleset_fd = ruleset.as_raw_fd();
-        // SAFETY: only async-signal-safe syscalls run between fork and exec; the
-        // ruleset descriptor stays open in the parent until spawn returns.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        enter_before_exec(command, &ruleset);
         Ok(ruleset)
     }
 }
@@ -766,8 +1020,14 @@ mod macos {
     /// win in SBPL, so the protected paths come last.
     pub(super) fn profile(policy: &Policy, temp: &Path) -> String {
         let mut p = String::from(
-            "(version 1)\n(deny default)\n(allow process-exec process-fork signal sysctl-read mach-lookup ipc-posix-shm iokit-open pseudo-tty network* system-socket file-ioctl)\n(allow file-read*)\n",
+            "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read mach-lookup ipc-posix-shm iokit-open pseudo-tty network* system-socket file-ioctl)\n(allow signal (target same-sandbox))\n(allow file-read*)\n",
         );
+        // The Falcon root (configuration, database, agents) is not readable;
+        // the working directory inside it is allowed again below.
+        p.push_str(&format!(
+            "(deny file-read-data (subpath {}))\n",
+            quote(&policy.root)
+        ));
         if let Some(home) = &policy.home {
             p.push_str(&format!(
                 "(deny file-read-data (subpath {}))\n",
@@ -788,6 +1048,13 @@ mod macos {
         writable.extend(cache.as_deref());
         for path in writable {
             p.push_str(&format!("(allow file-write* (subpath {}))\n", quote(path)));
+        }
+        // Read-only entries inside a writable directory (Codex's configuration
+        // inside ~/.codex): the later rule wins.
+        for path in &policy.read {
+            if policy.write.iter().any(|w| path.starts_with(w)) {
+                p.push_str(&format!("(deny file-write* (subpath {}))\n", quote(path)));
+            }
         }
         p.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\") (regex #\"^/dev/ttys\"))\n");
         // Unix sockets (such as keytwig's) are reachable only inside the writable

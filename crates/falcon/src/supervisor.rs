@@ -47,7 +47,15 @@ pub(crate) fn command(
     // The supervisor starts the worker inside the sandbox; without a policy the
     // worker runs unconfined (`[sandbox] mode = "off"`).
     match sandbox {
-        Some(policy) => command.env(crate::sandbox::POLICY_VAR, policy.encode()?),
+        Some(policy) => {
+            // Secrets of Falcon's tools stay with the MCP server, outside.
+            for name in &policy.strip_env {
+                command.env_remove(name);
+            }
+            command
+                .env(crate::sandbox::POLICY_VAR, policy.encode()?)
+                .current_dir(&policy.workspace)
+        }
         None => command.env_remove(crate::sandbox::POLICY_VAR),
     };
     #[cfg(unix)]

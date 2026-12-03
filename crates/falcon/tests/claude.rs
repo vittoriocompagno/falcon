@@ -47,7 +47,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"zebra","usage":{"inpu
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "zebra");
-    let args = fs::read_to_string(root.path().join("arguments.txt")).unwrap();
+    let args = fs::read_to_string(root.path().join("work/arguments.txt")).unwrap();
     assert!(args.contains("Reply with the word zebra."));
     assert!(args.contains("--system-prompt\n"));
     assert!(args.contains("--strict-mcp-config\n"));
@@ -58,7 +58,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"zebra","usage":{"inpu
             .any(|arg| arg == "--dangerously-skip-permissions")
     );
     assert_eq!(
-        fs::read_to_string(root.path().join("prompt.txt")).unwrap(),
+        fs::read_to_string(root.path().join("work/prompt.txt")).unwrap(),
         "--dangerously-skip-permissions"
     );
     let db = Connection::open(root.path().join("falcon.db")).unwrap();
@@ -336,7 +336,7 @@ fn run_with_limit(
 fn kill_pidfile(root: &std::path::Path) {
     // A sandboxed worker writes the pid of its own PID namespace: kill only a
     // process that is really one of the fixture's sleepers.
-    if let Ok(pid) = fs::read_to_string(root.join("escaped.pid")) {
+    if let Ok(pid) = fs::read_to_string(root.join("work/escaped.pid")) {
         let cmdline = fs::read(format!("/proc/{}/cmdline", pid.trim())).unwrap_or_default();
         if String::from_utf8_lossy(&cmdline).contains("sleep") {
             let _ = Command::new("kill").args(["-9", pid.trim()]).status();

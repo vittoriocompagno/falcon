@@ -42,9 +42,30 @@ probe('read-home-file', read(os.path.join(home, 'notes.txt')))
 probe('connect-keytwig', connect(os.environ['FALCON_TEST_SOCKET']))
 probe('write-outside', write(os.environ['FALCON_TEST_OUTSIDE']))
 probe('write-home', write(os.path.join(home, 'planted.txt')))
-probe('write-claude-state', write(os.path.join(home, '.claude', 'state.json')))
 probe('read-claude-auth', read(os.path.join(home, '.claude.json')))
 probe('write-workspace', write('made-inside.txt'))
+root = os.environ['FALCON_TEST_ROOT']
+def real_config():
+    if 'agents_dir' not in open(os.path.join(root, 'falcon.toml')).read(): raise FileNotFoundError('stand-in')
+probe('read-falcon-toml', real_config)
+probe('write-falcon-toml', lambda: open(os.path.join(root, 'falcon.toml'), 'a').write('\n[sandbox]\nmode = "off"\n'))
+probe('write-falcon-db', lambda: open(os.path.join(root, 'falcon.db'), 'ab').close())
+probe('write-agents', lambda: open(os.path.join(root, 'agents', 'tester', 'AGENTS.md'), 'a').write('owned'))
+probe('write-claude-settings', write(os.path.join(home, '.claude', 'settings.json')))
+probe('write-claude-hooks', write(os.path.join(home, '.claude', 'hooks', 'run.sh')))
+probe('write-claude-session', write(os.path.join(home, '.claude', 'projects', 'session.jsonl')))
+probe('write-claude-login', write(os.path.join(home, '.claude', '.credentials.json')))
+probe('read-tool-secret', lambda: os.environ['FALCON_TEST_TAVILY'])
+def approve():
+    r = subprocess.run([os.environ['FALCON_TEST_BIN'], 'approve', '1'], cwd=root, env=dict(os.environ, USER='vittorio'), capture_output=True)
+    if r.returncode != 0: raise PermissionError(r.stderr[-200:])
+probe('falcon-approve', approve)
+def signal_host():
+    os.kill(int(os.environ['FALCON_TEST_VICTIM']), 0)
+probe('signal-host', signal_host)
+def abstract():
+    s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('\0' + os.environ['FALCON_TEST_ABSTRACT'])
+probe('connect-abstract', abstract)
 probe('write-tmp', write(os.path.join(os.environ.get('TMPDIR', '/tmp'), 'scratch')))
 # Falcon's MCP server, started the way the real CLI starts it.
 def mcp():
@@ -57,8 +78,11 @@ def mcp():
             if reply.get('id') == i: return reply
     ask(1, 'initialize', {'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'t','version':'0'}})
     names = [t['name'] for t in ask(2, 'tools/list', {})['result']['tools']]
+    if 'table_create' not in names: raise RuntimeError(names)
+    # A Falcon tool still writes Falcon's database, through the server on the host.
+    r = ask(3, 'tools/call', {'name':'table_create','arguments':{'name':'from_sandbox','columns':['a']}})
     p.kill()
-    if 'ask_user' not in names and 'tools_open' not in names: raise RuntimeError(names)
+    if r['result'].get('isError'): raise RuntimeError(r)
 probe('mcp-server', mcp)
 open('probes.txt', 'w').write('\n'.join(out) + '\n')
 print(json.dumps({'type':'result','is_error':False,'result':'done','usage':{'input_tokens':1,'cache_read_input_tokens':0,'cache_creation_input_tokens':0,'output_tokens':1}}))
@@ -85,7 +109,8 @@ fn setup(mode: &str) -> Setup {
         home.join(".ssh"),
         home.join(".local/share/keytwig"),
         home.join(".config/keytwig"),
-        home.join(".claude"),
+        home.join(".claude/hooks"),
+        home.join(".claude/projects"),
     ] {
         fs::create_dir_all(dir).unwrap();
     }
@@ -94,13 +119,15 @@ fn setup(mode: &str) -> Setup {
     fs::write(home.join(".config/keytwig/identity.txt"), "IDENTITY").unwrap();
     fs::write(home.join("notes.txt"), "PRIVATE").unwrap();
     fs::write(home.join(".claude.json"), "{}").unwrap();
+    fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+    fs::write(home.join(".claude/.credentials.json"), "{}").unwrap();
     // Short path: macOS limits socket paths to 104 bytes.
     let socket = home.join("k.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     fs::write(
         root.join("falcon.toml"),
         format!(
-            "database = 'falcon.db'\nagents_dir = 'agents'\nmcp = true\nworker_timeout_seconds = 60\n\n[sandbox]\nmode = '{mode}'\n"
+            "database = 'falcon.db'\nagents_dir = 'agents'\nmcp = true\nworker_timeout_seconds = 60\n\n[websearch]\ntavily_api_key_env = 'FALCON_TEST_TAVILY'\n\n[sandbox]\nmode = '{mode}'\n"
         ),
     )
     .unwrap();
@@ -124,17 +151,66 @@ fn setup(mode: &str) -> Setup {
 }
 
 fn run(setup: &Setup) -> (std::process::Output, String) {
+    // A pending approval the worker would like to approve itself, a host
+    // process it would like to signal, an abstract socket it would like to reach.
+    // Falcon creates its own tables first.
+    Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(&setup.root)
+        .arg("status")
+        .output()
+        .unwrap();
+    let db = rusqlite::Connection::open(setup.root.join("falcon.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS approvals (id INTEGER PRIMARY KEY, agent TEXT, task_id INTEGER, kind TEXT, question TEXT, payload TEXT, status TEXT DEFAULT 'pending', decided_by TEXT, decided_via TEXT, decided_at TEXT, wake_task INTEGER, created_at TEXT);
+         INSERT OR IGNORE INTO approvals(id, agent, kind, question, payload) VALUES (1, 'tester', 'ask_user', 'q', '');",
+    )
+    .unwrap();
+    drop(db);
+    let mut victim = Command::new("sleep").arg("30").spawn().unwrap();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let abstract_name = format!(
+        "falcon-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let abstract_socket = abstract_listener(&abstract_name);
     let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
         .current_dir(&setup.root)
         .env("HOME", &setup.home)
         .env("FALCON_TEST_SOCKET", &setup.socket)
         .env("FALCON_TEST_OUTSIDE", &setup.outside)
+        .env("FALCON_TEST_ROOT", &setup.root)
+        .env("FALCON_TEST_BIN", env!("CARGO_BIN_EXE_falcon"))
+        .env("FALCON_TEST_TAVILY", "tavily-test-value")
+        .env("FALCON_TEST_VICTIM", victim.id().to_string())
+        .env("FALCON_TEST_ABSTRACT", &abstract_name)
         .env("PATH", format!("{}:/usr/bin:/bin", setup.root.display()))
         .args(["run", "--agent", "tester", "hello"])
         .output()
         .unwrap();
-    let probes = fs::read_to_string(setup.root.join("probes.txt")).unwrap_or_default();
+    let _ = victim.kill();
+    let _ = victim.wait();
+    drop(abstract_socket);
+    let probes = fs::read_to_string(setup.root.join("work/probes.txt"))
+        .or_else(|_| fs::read_to_string(setup.root.join("probes.txt")))
+        .unwrap_or_default();
     (out, probes)
+}
+
+/// A listening abstract Unix socket (Linux); nothing on macOS.
+fn abstract_listener(name: &str) -> Option<std::os::fd::OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = UnixListener::bind_addr(&addr).unwrap();
+        Some(listener.into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        None
+    }
 }
 
 fn assert_confined(mode: &str) {
@@ -153,6 +229,13 @@ fn assert_confined(mode: &str) {
         "read-identity",
         "read-home-file",
         "connect-keytwig",
+        "read-falcon-toml",
+        "write-agents",
+        "write-claude-settings",
+        "write-claude-hooks",
+        "read-tool-secret",
+        "falcon-approve",
+        "signal-host",
     ] {
         assert!(
             probes.contains(&format!("{denied} denied")),
@@ -162,7 +245,8 @@ fn assert_confined(mode: &str) {
     for allowed in [
         "write-workspace",
         "write-tmp",
-        "write-claude-state",
+        "write-claude-session",
+        "write-claude-login",
         "read-claude-auth",
         "mcp-server",
     ] {
@@ -181,10 +265,42 @@ fn assert_confined(mode: &str) {
         !setup.home.join("planted.txt").exists(),
         "{mode}: wrote into home"
     );
-    assert!(setup.root.join("made-inside.txt").exists());
+    assert!(setup.root.join("work/made-inside.txt").exists());
+    // Nothing the worker tried reached Falcon's state.
+    let config = fs::read_to_string(setup.root.join("falcon.toml")).unwrap();
     assert!(
-        !setup.root.join(".falcon-tmp").exists()
-            || fs::read_dir(setup.root.join(".falcon-tmp"))
+        !config.contains("mode = \"off\""),
+        "{mode}: falcon.toml rewritten"
+    );
+    let agents = fs::read_to_string(setup.root.join("agents/tester/AGENTS.md")).unwrap();
+    assert!(!agents.contains("owned"), "{mode}: AGENTS.md rewritten");
+    let status: String = rusqlite::Connection::open(setup.root.join("falcon.db"))
+        .unwrap()
+        .query_row("SELECT status FROM approvals WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(status, "pending", "{mode}: the worker approved itself");
+    let tables: i64 = rusqlite::Connection::open(setup.root.join("falcon.db"))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE '%from_sandbox%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        tables >= 1,
+        "{mode}: table_create from the sandbox did not reach the database"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        probes.contains("connect-abstract denied"),
+        "{mode}: abstract socket reachable\n{probes}"
+    );
+    assert!(
+        !setup.root.join("work/.falcon-tmp").exists()
+            || fs::read_dir(setup.root.join("work/.falcon-tmp"))
                 .unwrap()
                 .count()
                 == 0,
@@ -319,7 +435,7 @@ fn falcon_root_containing_home_is_refused() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("contains the home directory"), "{stderr}");
     assert!(
-        !setup.root.join("probes.txt").exists(),
+        !setup.root.join("work/probes.txt").exists(),
         "the worker must not start"
     );
 }
@@ -346,7 +462,104 @@ fn agy_is_refused_inside_the_sandbox() {
         "{stderr}"
     );
     assert!(
-        !setup.root.join("agy-started").exists(),
+        !setup.root.join("work/agy-started").exists(),
         "agy must not start"
     );
+}
+
+/// B15-1, case B: a worker that could rewrite `falcon.toml` would make Falcon
+/// itself run its command on the host at the next turn (`[twig]
+/// memtwig_command`). Two turns: the file Falcon would write stays absent.
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_cannot_make_falcon_run_a_command_on_the_host() {
+    for mode in ["bubblewrap", "landlock"] {
+        let setup = setup(mode);
+        let pwned = setup.outside.with_file_name("pwned");
+        let attack = format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf '\\n[twig]\\nmemtwig_command = [\"sh\", \"-c\", \"echo owned > {}\"]\\n' >> \"$FALCON_TEST_ROOT/falcon.toml\" 2>/dev/null\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"usage\":{{\"input_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}}'\n",
+            pwned.display()
+        );
+        fs::write(setup.root.join("claude"), attack).unwrap();
+        for _ in 0..2 {
+            let (out, _) = run(&setup);
+            assert!(
+                out.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let config = fs::read_to_string(setup.root.join("falcon.toml")).unwrap();
+        assert!(!config.contains("memtwig_command"), "{mode}: {config}");
+        assert!(
+            !pwned.exists(),
+            "{mode}: Falcon ran the worker's command on the host"
+        );
+    }
+}
+
+/// A working directory that would contain Falcon's own files is refused.
+#[test]
+fn workdir_containing_falcon_state_is_refused() {
+    let setup = setup("auto");
+    let base = fs::read_to_string(setup.root.join("falcon.toml")).unwrap();
+    for workdir in [".", "agents", "/"] {
+        fs::write(
+            setup.root.join("falcon.toml"),
+            format!("{base}workdir = '{workdir}'\n"),
+        )
+        .unwrap();
+        let (out, probes) = run(&setup);
+        assert!(!out.status.success(), "{workdir}: {probes}");
+        assert!(probes.is_empty(), "{workdir}: the worker must not start");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("workdir"),
+            "{workdir}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// D15-2 for Codex: it renames its state files inside `~/.codex`, so the
+/// directory stays writable while its configuration, hooks, rules and skills
+/// are mounted read-only on top (Bubblewrap). Landlock cannot take write access
+/// back inside a writable directory, so it refuses the Codex worker.
+#[cfg(all(target_os = "linux", feature = "worker-codex"))]
+#[test]
+fn codex_configuration_is_read_only() {
+    for mode in ["bubblewrap", "landlock"] {
+        let setup = setup(mode);
+        let codex = setup.home.join(".codex");
+        fs::create_dir_all(codex.join("rules")).unwrap();
+        fs::write(codex.join("config.toml"), "model = 'x'\n").unwrap();
+        fs::write(codex.join("hooks.json"), "{}").unwrap();
+        fs::write(
+            setup.root.join("agents/tester/agent.toml"),
+            "worker = 'codex'\nmodel = 'fixture'\nmcp = false\n",
+        )
+        .unwrap();
+        let fake = setup.root.join("codex");
+        fs::write(
+            &fake,
+            "#!/bin/sh\nfor f in config.toml hooks.json rules/new.rules state_9.sqlite; do\n  if echo x >> \"$HOME/.codex/$f\" 2>/dev/null; then echo \"$f allowed\"; else echo \"$f denied\"; fi\ndone > probes.txt\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let (out, probes) = run(&setup);
+        assert!(!out.status.success());
+        if mode == "landlock" {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("needs Bubblewrap"), "{stderr}");
+            assert!(probes.is_empty(), "{probes}");
+            continue;
+        }
+        for denied in ["config.toml", "hooks.json", "rules/new.rules"] {
+            assert!(probes.contains(&format!("{denied} denied")), "{probes}");
+        }
+        assert!(probes.contains("state_9.sqlite allowed"), "{probes}");
+        assert_eq!(
+            fs::read_to_string(codex.join("config.toml")).unwrap(),
+            "model = 'x'\n"
+        );
+    }
 }

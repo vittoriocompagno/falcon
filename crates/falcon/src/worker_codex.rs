@@ -66,9 +66,11 @@ pub(crate) fn run(
     timeout: u64,
     mcp: Option<&crate::core::McpServer>,
 ) -> Result<Response> {
-    // `cwd` is the Falcon root: the sandbox confines the session to it.
+    // `cwd` is the Falcon root; a sandboxed session starts and writes only in
+    // the sandbox's working directory.
     let sandbox = crate::sandbox::Policy::for_worker(cwd, "codex")?;
     let sandbox = sandbox.as_ref();
+    let cwd = sandbox.map_or(cwd, |policy| policy.workspace.as_path());
     let mut spawn =
         crate::supervisor::command(command.unwrap_or(Path::new("codex")), timeout, sandbox)?;
     spawn

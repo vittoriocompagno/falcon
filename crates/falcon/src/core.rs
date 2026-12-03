@@ -581,6 +581,28 @@ pub(crate) fn run_observed(
     Ok(last.response.text)
 }
 
+/// For a sandboxed worker with Falcon's MCP server: the server runs on the
+/// host behind a socket in the working directory (the worker cannot reach the
+/// database), and the CLI gets a relay to it. The broker lives as long as the
+/// returned value.
+#[cfg(any(feature = "worker-claude", feature = "worker-codex"))]
+type Relayed = (Option<Box<dyn std::any::Any>>, Option<McpServer>);
+
+#[cfg(any(feature = "worker-claude", feature = "worker-codex"))]
+fn sandboxed_mcp(
+    sandbox: Option<&crate::sandbox::Policy>,
+    mcp: Option<&McpServer>,
+) -> Result<Relayed> {
+    #[cfg(feature = "mcp")]
+    if let (Some(policy), Some(server)) = (sandbox, mcp) {
+        let broker = crate::mcp_broker::Broker::start(&policy.workspace, server)?;
+        let relayed = broker.relayed()?;
+        return Ok((Some(Box::new(broker)), Some(relayed)));
+    }
+    let _ = (sandbox, mcp);
+    Ok((None, None))
+}
+
 fn invoke(
     agent: &WorkerSpec,
     root: &Path,
@@ -618,17 +640,21 @@ fn invoke(
     }
     #[cfg(feature = "worker-claude")]
     if agent.worker == "claude" {
+        let sandbox = crate::sandbox::Policy::for_worker(root, "claude")?;
+        let (_broker, relayed) = sandboxed_mcp(sandbox.as_ref(), mcp)?;
         return crate::worker_claude::run(
             &agent.model,
             instructions,
             prompt,
             timeout,
-            mcp,
-            crate::sandbox::Policy::for_worker(root, "claude")?.as_ref(),
+            relayed.as_ref().or(mcp),
+            sandbox.as_ref(),
         );
     }
     #[cfg(feature = "worker-codex")]
     if agent.worker == "codex" {
+        let sandbox = crate::sandbox::Policy::for_worker(root, "codex")?;
+        let (_broker, relayed) = sandboxed_mcp(sandbox.as_ref(), mcp)?;
         return crate::worker_codex::run(
             agent.command.as_deref(),
             root,
@@ -636,7 +662,7 @@ fn invoke(
             instructions,
             prompt,
             timeout,
-            mcp,
+            relayed.as_ref().or(mcp),
         );
     }
     let _ = (
