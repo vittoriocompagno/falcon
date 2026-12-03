@@ -59,3 +59,20 @@ fn tokens_reports_full_price_and_filters_by_agent_and_dates() {
         .unwrap();
     assert!(!bad.status.success());
 }
+
+#[test]
+fn unknown_cache_write_is_not_reported_as_zero() {
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("falcon.toml"), "database = 'falcon.db'\n").unwrap();
+    let db = Connection::open(tmp.path().join("falcon.db")).unwrap();
+    db.execute_batch("CREATE TABLE ledger (turn_id INTEGER, agent TEXT, ts TEXT, input INTEGER, cache_read INTEGER, cache_write INTEGER, cache_write_reported INTEGER, output INTEGER);
+      INSERT INTO ledger VALUES (1,'alpha','2026-01-02T10:00:00Z',100,70,0,0,10),(1,'alpha','2026-01-02T10:00:01Z',50,30,20,1,5);").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(tmp.path())
+        .arg("tokens")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("turn\t1\t150\t100\tunknown\t15"), "{text}");
+}
