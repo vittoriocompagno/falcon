@@ -19,7 +19,7 @@ struct Config {
 struct Agent {
     worker: String,
     model: String,
-    response_file: PathBuf,
+    response_file: Option<PathBuf>,
 }
 
 pub(crate) struct Response {
@@ -101,7 +101,15 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
 fn invoke(agent: &Agent, dir: &Path, instructions: &str, prompt: &str) -> Result<Response> {
     #[cfg(feature = "worker-fake")]
     if agent.worker == "fake" {
-        return crate::worker_fake::run(&dir.join(&agent.response_file), instructions, prompt);
+        let response_file = agent
+            .response_file
+            .as_ref()
+            .ok_or("fake worker requires response_file")?;
+        return crate::worker_fake::run(&dir.join(response_file), instructions, prompt);
+    }
+    #[cfg(feature = "worker-claude")]
+    if agent.worker == "claude" {
+        return crate::worker_claude::run(&agent.model, instructions, prompt);
     }
     #[cfg(not(feature = "worker-fake"))]
     let _ = (dir, instructions, prompt, &agent.response_file);

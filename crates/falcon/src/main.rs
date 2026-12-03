@@ -1,5 +1,7 @@
 #[cfg(feature = "core")]
 mod core;
+#[cfg(feature = "worker-claude")]
+mod worker_claude;
 #[cfg(feature = "worker-fake")]
 mod worker_fake;
 
