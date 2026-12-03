@@ -115,6 +115,10 @@ fn invoke(
             .ok_or("fake worker requires response_file")?;
         return crate::worker_fake::run(&dir.join(file), instructions, prompt);
     }
+    #[cfg(feature = "worker-claude")]
+    if agent.worker == "claude" {
+        return crate::worker_claude::run(&agent.model, instructions, prompt);
+    }
     #[cfg(feature = "worker-codex")]
     if agent.worker == "codex" {
         return crate::worker_codex::run(
