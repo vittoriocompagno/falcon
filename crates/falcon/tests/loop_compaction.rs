@@ -471,7 +471,7 @@ fn loop_history_reaches_only_the_loop_worker_after_a_stable_prefix() {
     write_agent(root, "l", "worker='loop'\nmodel='cheap'\n", "Be helpful");
     ok(falcon(root, &["run", "--agent", "c", "claude one"]));
     ok(falcon(root, &["run", "--agent", "c", "claude two"]));
-    let args = fs::read_to_string(root.join("work/arguments.txt")).unwrap();
+    let args = fs::read_to_string(root.join("work/c/arguments.txt")).unwrap();
     let second = args.split("--end--\n").nth(1).unwrap();
     assert!(!second.contains("claude one"), "{second}");
     assert!(!second.contains("claude-says-hi"), "{second}");
@@ -528,7 +528,7 @@ fn loop_api_key_is_removed_from_command_line_worker_environment() {
             .unwrap())
     };
     run("c");
-    let environment = fs::read_to_string(root.join("work/environment.txt")).unwrap();
+    let environment = fs::read_to_string(root.join("work/c/environment.txt")).unwrap();
     assert!(environment.contains("PATH="));
     assert!(!environment.contains("FALCON_TEST_LOOP_KEY"));
     assert!(!environment.contains("not-a-real-key-123"));
@@ -670,7 +670,7 @@ fn default_loop_key_name_is_removed_even_with_a_custom_api_key_env() {
             .unwrap())
     };
     run("c");
-    let environment = fs::read_to_string(root.join("work/environment.txt")).unwrap();
+    let environment = fs::read_to_string(root.join("work/c/environment.txt")).unwrap();
     assert!(
         !environment.contains("FALCON_TEST_LOOP_KEY"),
         "{environment}"

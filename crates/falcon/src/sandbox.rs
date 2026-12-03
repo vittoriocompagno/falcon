@@ -56,88 +56,203 @@ const PROTECTED_HOME: &[&str] = &[
     ".git-credentials",
 ];
 
-/// State each worker CLI keeps in the home directory, relative to it: what it
-/// reads (configuration, settings, hooks, commands: read-only, so a worker
-/// cannot leave something the CLI runs later outside the sandbox), and the
-/// entries it must write (sign-in files that refreshed tokens are written back
-/// to, sessions, logs and caches). A trailing `*` matches every existing entry
-/// with that prefix; entries that do not exist are skipped.
-fn cli_state(worker: &str) -> (&'static [&'static str], &'static [&'static str]) {
+/// The directory a worker CLI keeps under the home directory, and how much of it
+/// the worker sees. Whatever the CLI reads as configuration or instructions
+/// (settings, hooks, `AGENTS.md`, `CLAUDE.md`, prompts, skills, agents), and
+/// would read again in later sessions outside the sandbox, stays read-only, and
+/// so do names that do not exist yet: a worker must not leave something there.
+struct CliHome {
+    /// The directory, relative to the home directory.
+    dir: &'static str,
+    /// Entries written back to the host: the sign-in, whose refreshed tokens
+    /// the user's own sessions need.
+    writable: &'static [&'static str],
+    /// Bubblewrap mounts the entries one by one into the empty home directory,
+    /// so anything else the CLI creates (sessions, logs, caches, new files)
+    /// stays inside the sandbox and is lost. `Some` lists the entries shown
+    /// read-only (a trailing `*` matches a prefix); `None` shows every entry
+    /// except `private`.
+    shown: Option<&'static [&'static str]>,
+    /// Entries never shown (`shown: None`): the sandbox starts them empty.
+    /// Session files a CLI sources or replays later belong here.
+    private: &'static [&'static str],
+    /// Landlock and Seatbelt cannot give the worker an empty copy, so they show
+    /// the directory read-only and these entries writable in place; `None`
+    /// refuses the worker with those backends.
+    in_place: Option<&'static [&'static str]>,
+    /// Files in the home directory itself, read-only.
+    files: &'static [&'static str],
+}
+
+fn cli_home(worker: &str) -> Option<CliHome> {
     match worker {
-        "claude" => (
-            &[".claude", ".claude.json"],
-            &[
-                ".claude/.credentials.json",
-                ".claude/.credentials.lock",
-                ".claude/projects",
-                ".claude/sessions",
-                ".claude/session-env",
-                ".claude/shell-snapshots",
-                ".claude/todos",
-                ".claude/statsig",
-                ".claude/file-history",
-                ".claude/history.jsonl",
-                ".claude/debug",
-                ".claude/tasks",
-                ".claude/telemetry",
-                ".claude/cache",
-                ".claude/plans",
-                ".claude/paste-cache",
-                ".claude/ide",
-                ".claude/mcp-needs-auth-cache.json",
-                ".claude/stats-cache.json",
-                ".claude/.last-cleanup",
+        "claude" => Some(CliHome {
+            dir: ".claude",
+            writable: &[".credentials.json", ".credentials.lock"],
+            shown: None,
+            private: &[
+                "projects",
+                "sessions",
+                "session-env",
+                "shell-snapshots",
+                "todos",
+                "statsig",
+                "file-history",
+                "history.jsonl",
+                "debug",
+                "tasks",
+                "telemetry",
+                "cache",
+                "plans",
+                "paste-cache",
+                "ide",
+                "backups",
+                "mcp-needs-auth-cache.json",
+                "stats-cache.json",
+                ".last-cleanup",
             ],
-        ),
-        // Codex replaces its state files by renaming inside ~/.codex, so the
-        // directory itself must be writable; its configuration, hooks, rules,
-        // skills and plugins are mounted read-only on top (Bubblewrap only:
-        // Landlock cannot take write access back inside a writable directory).
-        "codex" => (
-            &[
-                ".codex/config*",
-                ".codex/hooks*",
-                ".codex/AGENTS*",
-                ".codex/requirements*",
-                ".codex/managed_config*",
-                ".codex/rules",
-                ".codex/skills",
-                ".codex/plugins",
-                ".codex/packages",
-                ".codex/prompts",
-                ".codex/agents",
-                ".codex/.hook-trust",
+            // Nothing a later session sources or loads as instructions: not
+            // session-env or shell-snapshots (sourced before commands), not
+            // other projects' memory, todos or file history. The worker's own
+            // project folder is added for its transcript.
+            in_place: Some(&[
+                "statsig",
+                "telemetry",
+                "debug",
+                "cache",
+                "sessions",
+                "stats-cache.json",
+                ".last-cleanup",
+            ]),
+            files: &[".claude.json"],
+        }),
+        // Codex writes its state (databases, sessions, logs, caches) inside
+        // ~/.codex by renaming files there; only the sign-in and the
+        // installation id reach the host, the rest is fresh in the sandbox.
+        // Its memories are not shown either: they are loaded into later
+        // sessions.
+        "codex" => Some(CliHome {
+            dir: ".codex",
+            writable: &[
+                "auth.json",
+                "auth.json.lock",
+                "auth.lock",
+                "installation_id",
             ],
-            &[".codex"],
-        ),
-        _ => (&[], &[]),
+            shown: Some(&[
+                "config*",
+                "hooks*",
+                "AGENTS*",
+                "requirements*",
+                "managed_config*",
+                "rules",
+                "skills",
+                "plugins",
+                "packages",
+                "prompts",
+                "agents",
+                ".hook-trust",
+            ]),
+            private: &[],
+            in_place: None,
+            files: &[],
+        }),
+        _ => None,
     }
 }
 
-/// The existing entries `pattern` (relative to `home`, `*` only at the end) names.
-fn expand(home: &Path, pattern: &str) -> Vec<PathBuf> {
-    let Some(prefix) = pattern.strip_suffix('*') else {
-        let path = home.join(pattern);
-        return if path.exists() {
-            vec![path]
-        } else {
-            Vec::new()
-        };
-    };
-    let full = home.join(prefix);
-    let (Some(dir), Some(start)) = (full.parent(), full.file_name()) else {
-        return Vec::new();
-    };
-    let start = start.to_string_lossy().into_owned();
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&start))
-        .map(|e| e.path())
+/// Whether `name` matches `pattern` (`*` only at the end).
+fn matches(pattern: &str, name: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == pattern,
+    }
+}
+
+/// The folder Claude Code keeps a project's sessions in: the project path with
+/// every character other than ASCII letters and digits turned into `-`.
+fn claude_project(home: &Path, workspace: &Path) -> PathBuf {
+    let name: String = workspace
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    found.sort();
-    found
+    home.join(".claude/projects").join(name)
+}
+
+/// The read-only and writable paths of `cli` for `backend`.
+fn cli_paths(
+    cli: &CliHome,
+    home: &Path,
+    workspace: &Path,
+    backend: Backend,
+    worker: &str,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let dir = home.join(cli.dir);
+    let mut read: Vec<PathBuf> = cli
+        .files
+        .iter()
+        .map(|f| home.join(f))
+        .filter(|p| p.exists())
+        .collect();
+    let mut write = Vec::new();
+    if backend == Backend::Bubblewrap {
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            let path = dir.join(&name);
+            if cli.writable.contains(&name.as_str()) {
+                // A sign-in that is a symlink is not followed out of the folder.
+                if !path.is_symlink() {
+                    write.push(path);
+                }
+            } else if match cli.shown {
+                Some(shown) => shown.iter().any(|p| matches(p, &name)),
+                None => !cli.private.contains(&name.as_str()),
+            } {
+                read.push(path);
+            }
+        }
+        return Ok((read, write));
+    }
+    let Some(in_place) = cli.in_place else {
+        return Err(format!(
+            "the {worker} worker needs Bubblewrap: {} cannot keep {} read-only while giving the worker a private copy of the rest (install bubblewrap and use [sandbox] mode = \"auto\" or \"bubblewrap\")",
+            backend.name(),
+            dir.display()
+        )
+        .into());
+    };
+    if dir.exists() {
+        read.push(dir.clone());
+        // Landlock and Seatbelt check the file a symlink points to: its target
+        // is shown read-only too (checked against protected paths later).
+        let links = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        read.extend(
+            links
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+                .filter_map(|e| e.path().canonicalize().ok())
+                .filter(|target| !target.starts_with(&dir)),
+        );
+    }
+    write.extend(
+        cli.writable
+            .iter()
+            .chain(in_place)
+            .map(|n| dir.join(n))
+            .filter(|p| p.exists() && !p.is_symlink()),
+    );
+    if worker == "claude" && dir.exists() {
+        let project = claude_project(home, workspace);
+        std::fs::create_dir_all(&project)?;
+        write.push(project);
+    }
+    Ok((read, write))
 }
 
 /// Default working directory of sandboxed workers, inside the Falcon root.
@@ -328,7 +443,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 impl Policy {
     /// The policy for a worker of kind `worker` in Falcon root `root`, or `None`
     /// with `[sandbox] mode = "off"`.
-    pub(crate) fn for_worker(root: &Path, worker: &str) -> Result<Option<Self>> {
+    pub(crate) fn for_worker(root: &Path, worker: &str, agent: &str) -> Result<Option<Self>> {
         let text = std::fs::read_to_string(root.join("falcon.toml"))?;
         let mut file: File = toml::from_str(&text)
             .map_err(|e| format!("invalid [sandbox] section in falcon.toml: {}", e.message()))?;
@@ -387,9 +502,6 @@ impl Policy {
                     .map(|p| home.join(p))
                     .filter(|p| p.exists()),
             );
-            let (state, writable) = cli_state(worker);
-            read.extend(state.iter().flat_map(|p| expand(home, p)));
-            write.extend(writable.iter().flat_map(|p| expand(home, p)));
         }
         // Falcon itself: the MCP relay and the supervisor run from here.
         if let Some(dir) = std::env::current_exe()?.canonicalize()?.parent() {
@@ -408,16 +520,16 @@ impl Policy {
         );
         std::fs::create_dir_all(&workdir)
             .map_err(|e| format!("sandbox workdir {}: {e}", workdir.display()))?;
-        let workdir = workdir.canonicalize()?;
+        let base = workdir.canonicalize()?;
         let mut falcon_state = vec![root.clone(), root.join("falcon.toml")];
         falcon_state.push(resolve(
             file.database.as_deref().unwrap_or(Path::new("falcon.db")),
         ));
         falcon_state.extend(file.agents_dir.as_deref().map(resolve));
-        if let Some(inside) = falcon_state.iter().find(|p| p.starts_with(&workdir)) {
+        if let Some(inside) = falcon_state.iter().find(|p| p.starts_with(&base)) {
             return Err(format!(
                 "sandbox workdir {} contains {}: Falcon's configuration, database and agents must stay outside it",
-                workdir.display(),
+                base.display(),
                 inside.display()
             )
             .into());
@@ -444,13 +556,34 @@ impl Policy {
             .into());
         }
         if let Some(home) = &home
-            && home.starts_with(&workdir)
+            && home.starts_with(&base)
         {
             return Err(format!(
                 "sandbox workdir {} contains the home directory",
-                workdir.display()
+                base.display()
             )
             .into());
+        }
+        // Each agent works in its own folder: another agent's files are not
+        // there.
+        crate::core::single_component(agent)?;
+        let workdir = base.join(agent);
+        std::fs::create_dir_all(&workdir)?;
+        let workdir = workdir.canonicalize()?;
+        if let (Some(home), Some(cli)) = (&home, cli_home(worker)) {
+            let (cli_read, cli_write) = cli_paths(&cli, home, &workdir, backend, worker)?;
+            // A symlinked entry is shown where it points; the CLI's own files
+            // never expose a protected path, Falcon's state or a folder holding
+            // the home: such entries are left out.
+            let deny = protected(Some(home));
+            let shown = |path: &PathBuf| {
+                let target = path.canonicalize().unwrap_or_else(|_| path.clone());
+                !(deny.iter().any(|d| overlaps(&target, d))
+                    || home.starts_with(&target)
+                    || falcon_state.iter().any(|f| overlaps(&target, f)))
+            };
+            read.extend(cli_read.into_iter().filter(&shown));
+            write.extend(cli_write.into_iter().filter(&shown));
         }
         for path in std::iter::once(&workdir).chain(&read).chain(&write) {
             if let Some(blocked) = deny.iter().find(|d| overlaps(path, d)) {
@@ -477,6 +610,18 @@ impl Policy {
                 "sandbox landlock cannot keep {} read-only inside the writable {}: the {worker} worker needs Bubblewrap (install bubblewrap, or set [sandbox] mode = \"auto\")",
                 inner.display(),
                 outer.display()
+            )
+            .into());
+        }
+        // Bubblewrap cannot mount over a symlink inside a writable path, so it
+        // would stay replaceable.
+        if let Some(link) = read
+            .iter()
+            .find(|r| r.is_symlink() && write.iter().any(|w| r.starts_with(w)))
+        {
+            return Err(format!(
+                "sandbox read path {} is a symlink inside a writable path: it would stay replaceable",
+                link.display()
             )
             .into());
         }
@@ -745,13 +890,8 @@ mod linux {
             .chain(policy.write.iter().map(|p| (p.as_path(), "--bind-try")))
             .chain(std::iter::once((policy.workspace.as_path(), "--bind")))
             .collect();
-        // A symlink inside a writable directory cannot be a mount point; the
-        // file it points to stays out of reach unless mounted on its own.
-        mounts.retain(|(path, flag)| {
-            !(*flag == "--ro-bind-try"
-                && path.is_symlink()
-                && policy.write.iter().any(|w| path.starts_with(w)))
-        });
+        // A symlink inside a writable directory cannot be a mount point, and
+        // would stay replaceable: such a policy is refused in `for_worker`.
         mounts.sort_by_key(|(path, _)| path.components().count());
         for (path, flag) in mounts {
             push(&[flag.as_ref(), path.as_os_str(), path.as_os_str()]);

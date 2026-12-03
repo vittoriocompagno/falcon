@@ -57,6 +57,7 @@ fn ledger_usage((input, cache_read, cache_write, output): Totals) -> Vec<Usage> 
     }]
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     command: Option<&Path>,
     cwd: &Path,
@@ -65,11 +66,10 @@ pub(crate) fn run(
     prompt: &str,
     timeout: u64,
     mcp: Option<&crate::core::McpServer>,
+    sandbox: Option<&crate::sandbox::Policy>,
 ) -> Result<Response> {
     // `cwd` is the Falcon root; a sandboxed session starts and writes only in
     // the sandbox's working directory.
-    let sandbox = crate::sandbox::Policy::for_worker(cwd, "codex")?;
-    let sandbox = sandbox.as_ref();
     let cwd = sandbox.map_or(cwd, |policy| policy.workspace.as_path());
     let mut spawn =
         crate::supervisor::command(command.unwrap_or(Path::new("codex")), timeout, sandbox)?;

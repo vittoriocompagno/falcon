@@ -101,8 +101,8 @@ fn claude_session_gets_the_falcon_server_when_enabled() {
 
     run_falcon(root.path());
 
-    let args = fs::read_to_string(root.path().join("work/arguments.txt")).unwrap();
-    let tools = fs::read_to_string(root.path().join("work/tools.txt")).unwrap();
+    let args = fs::read_to_string(root.path().join("work/tester/arguments.txt")).unwrap();
+    let tools = fs::read_to_string(root.path().join("work/tester/tools.txt")).unwrap();
     assert!(tools.lines().any(|line| line == "skill_load"), "{tools}");
     assert!(tools.lines().any(|line| line == "tools_open"), "{tools}");
     let lines: Vec<&str> = args.lines().collect();
@@ -132,11 +132,11 @@ fn claude_session_without_the_server_keeps_an_empty_mcp_config() {
 
     run_falcon(root.path());
 
-    let args = fs::read_to_string(root.path().join("work/arguments.txt")).unwrap();
+    let args = fs::read_to_string(root.path().join("work/tester/arguments.txt")).unwrap();
     assert!(args.contains("\n{\"mcpServers\":{}}\n"), "{args}");
     assert!(args.contains("--safe-mode\n"), "{args}");
     assert!(!args.contains("--allowedTools"), "{args}");
-    assert!(!root.path().join("work/tools.txt").exists());
+    assert!(!root.path().join("work/tester/tools.txt").exists());
 }
 
 #[cfg(feature = "worker-codex")]
@@ -186,7 +186,7 @@ send({{'method':'turn/completed','params':{{'threadId':'t1','turn':{{'id':'turn1
 
     run_falcon(root.path());
 
-    let tools = fs::read_to_string(root.path().join("work/tools.txt")).unwrap();
+    let tools = fs::read_to_string(root.path().join("work/tester/tools.txt")).unwrap();
     assert!(tools.lines().any(|line| line == "skill_load"), "{tools}");
     assert!(tools.lines().any(|line| line == "tools_open"), "{tools}");
     assert!(!root.path().join(".codex").exists());

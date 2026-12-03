@@ -344,7 +344,7 @@ fn daemon_kill_stops_worker_process_tree() {
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let pidfile = root.path().join("work/child.pid");
+    let pidfile = root.path().join("work/tester/child.pid");
     while !pidfile.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(25));
     }

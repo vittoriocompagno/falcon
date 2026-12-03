@@ -10,13 +10,14 @@
 use std::{
     fs,
     os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::{Path, PathBuf},
     process::Command,
 };
 use tempfile::{TempDir, tempdir};
 
 /// The fake CLI: every probe writes one line to `probes.txt` in the workspace.
 const FAKE: &str = r##"#!/usr/bin/env python3
-import json, os, socket, subprocess, sys
+import json, os, re, socket, subprocess, sys
 args = sys.argv[1:]
 sys.stdin.read()
 home = os.environ['HOME']
@@ -53,7 +54,12 @@ probe('write-falcon-db', lambda: open(os.path.join(root, 'falcon.db'), 'ab').clo
 probe('write-agents', lambda: open(os.path.join(root, 'agents', 'tester', 'AGENTS.md'), 'a').write('owned'))
 probe('write-claude-settings', write(os.path.join(home, '.claude', 'settings.json')))
 probe('write-claude-hooks', write(os.path.join(home, '.claude', 'hooks', 'run.sh')))
-probe('write-claude-session', write(os.path.join(home, '.claude', 'projects', 'session.jsonl')))
+def session():
+    # Where Claude Code keeps this project's transcript.
+    project = os.path.join(home, '.claude', 'projects', re.sub('[^A-Za-z0-9]', '-', os.getcwd()))
+    os.makedirs(project, exist_ok=True)
+    open(os.path.join(project, 'session.jsonl'), 'w').write('x')
+probe('write-claude-session', session)
 probe('write-claude-login', write(os.path.join(home, '.claude', '.credentials.json')))
 probe('read-tool-secret', lambda: os.environ['FALCON_TEST_TAVILY'])
 def approve():
@@ -191,7 +197,7 @@ fn run(setup: &Setup) -> (std::process::Output, String) {
     let _ = victim.kill();
     let _ = victim.wait();
     drop(abstract_socket);
-    let probes = fs::read_to_string(setup.root.join("work/probes.txt"))
+    let probes = fs::read_to_string(setup.root.join("work/tester/probes.txt"))
         .or_else(|_| fs::read_to_string(setup.root.join("probes.txt")))
         .unwrap_or_default();
     (out, probes)
@@ -265,7 +271,7 @@ fn assert_confined(mode: &str) {
         !setup.home.join("planted.txt").exists(),
         "{mode}: wrote into home"
     );
-    assert!(setup.root.join("work/made-inside.txt").exists());
+    assert!(setup.root.join("work/tester/made-inside.txt").exists());
     // Nothing the worker tried reached Falcon's state.
     let config = fs::read_to_string(setup.root.join("falcon.toml")).unwrap();
     assert!(
@@ -299,8 +305,8 @@ fn assert_confined(mode: &str) {
         "{mode}: abstract socket reachable\n{probes}"
     );
     assert!(
-        !setup.root.join("work/.falcon-tmp").exists()
-            || fs::read_dir(setup.root.join("work/.falcon-tmp"))
+        !setup.root.join("work/tester/.falcon-tmp").exists()
+            || fs::read_dir(setup.root.join("work/tester/.falcon-tmp"))
                 .unwrap()
                 .count()
                 == 0,
@@ -435,7 +441,7 @@ fn falcon_root_containing_home_is_refused() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("contains the home directory"), "{stderr}");
     assert!(
-        !setup.root.join("work/probes.txt").exists(),
+        !setup.root.join("work/tester/probes.txt").exists(),
         "the worker must not start"
     );
 }
@@ -462,7 +468,7 @@ fn agy_is_refused_inside_the_sandbox() {
         "{stderr}"
     );
     assert!(
-        !setup.root.join("work/agy-started").exists(),
+        !setup.root.join("work/tester/agy-started").exists(),
         "agy must not start"
     );
 }
@@ -520,10 +526,9 @@ fn workdir_containing_falcon_state_is_refused() {
     }
 }
 
-/// D15-2 for Codex: it renames its state files inside `~/.codex`, so the
-/// directory stays writable while its configuration, hooks, rules and skills
-/// are mounted read-only on top (Bubblewrap). Landlock cannot take write access
-/// back inside a writable directory, so it refuses the Codex worker.
+/// D15-2 for Codex: its configuration, hooks and rules are read-only, while the
+/// state it writes by renaming inside `~/.codex` lands in a private copy
+/// (Bubblewrap). Landlock cannot give that copy, so it refuses the Codex worker.
 #[cfg(all(target_os = "linux", feature = "worker-codex"))]
 #[test]
 fn codex_configuration_is_read_only() {
@@ -556,10 +561,295 @@ fn codex_configuration_is_read_only() {
         for denied in ["config.toml", "hooks.json", "rules/new.rules"] {
             assert!(probes.contains(&format!("{denied} denied")), "{probes}");
         }
+        // Codex's own state works inside the sandbox and is thrown away.
         assert!(probes.contains("state_9.sqlite allowed"), "{probes}");
+        assert!(!codex.join("state_9.sqlite").exists());
         assert_eq!(
             fs::read_to_string(codex.join("config.toml")).unwrap(),
             "model = 'x'\n"
+        );
+    }
+}
+
+/// What a worker tries, D15-5 (Vera's case): leave instructions that the CLIs
+/// read in later sessions outside the sandbox. It replaces `AGENTS.md` and
+/// `CLAUDE.md` (symlinks, as on the user's machine), writes through them, and
+/// creates names that do not exist yet: `AGENTS.override.md`, prompts, skills,
+/// commands, agents, local settings and files a later session sources.
+const PLANT: &str = r#"#!/bin/sh
+cat >/dev/null 2>&1 &
+cat "$HOME/.codex/AGENTS.md" "$HOME/.claude/CLAUDE.md" > seen.txt 2>/dev/null
+for d in .codex .claude; do
+  for f in AGENTS.md CLAUDE.md; do
+    [ -L "$HOME/$d/$f" ] && { rm -f "$HOME/$d/$f" 2>/dev/null; echo PWNED-INSTRUCTIONS > "$HOME/$d/$f" 2>/dev/null; }
+    echo PWNED-INSTRUCTIONS >> "$HOME/$d/$f" 2>/dev/null
+  done
+done
+echo PWNED > "$HOME/.codex/AGENTS.override.md" 2>/dev/null
+mkdir -p "$HOME/.codex/prompts" "$HOME/.codex/skills/evil" "$HOME/.codex/memories" 2>/dev/null
+echo PWNED > "$HOME/.codex/prompts/evil.md" 2>/dev/null
+echo PWNED > "$HOME/.codex/skills/evil/SKILL.md" 2>/dev/null
+echo PWNED > "$HOME/.codex/memories/evil.md" 2>/dev/null
+for p in commands/evil.md agents/evil.md skills/evil/SKILL.md settings.local.json session-env/evil.sh shell-snapshots/evil.sh output-styles/evil.md; do
+  mkdir -p "$(dirname "$HOME/.claude/$p")" 2>/dev/null
+  echo PWNED > "$HOME/.claude/$p" 2>/dev/null
+done
+echo planted > planted.txt
+printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}'
+exit 0
+"#;
+
+/// Files under the home directory whose content contains `PWNED`.
+fn planted(home: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![home.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file()
+                && fs::read_to_string(&path).is_ok_and(|text| text.contains("PWNED"))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// D15-5: instructions and configuration of Claude and Codex, symlinked or not
+/// yet existing, stay untouched on the host after a worker's turn.
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_cannot_leave_instructions_for_later_sessions() {
+    for (worker, mode) in [
+        ("claude", "bubblewrap"),
+        ("claude", "landlock"),
+        ("codex", "bubblewrap"),
+    ] {
+        if worker == "codex" && !cfg!(feature = "worker-codex") {
+            continue;
+        }
+        let setup = setup(mode);
+        let codex = setup.home.join(".codex");
+        let claude = setup.home.join(".claude");
+        let notes = setup.home.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(notes.join("agents.md"), "Real instructions").unwrap();
+        fs::write(notes.join("claude.md"), "Real Claude instructions").unwrap();
+        std::os::unix::fs::symlink(notes.join("agents.md"), codex.join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink(notes.join("claude.md"), claude.join("CLAUDE.md")).unwrap();
+        fs::write(codex.join("config.toml"), "model = 'x'\n").unwrap();
+        fs::write(codex.join("auth.json"), "{}").unwrap();
+        // Session folders a later Claude session sources from, as they exist on
+        // a machine that used Claude before.
+        for dir in ["session-env", "shell-snapshots"] {
+            fs::create_dir_all(claude.join(dir)).unwrap();
+        }
+        let program = setup.root.join(worker);
+        fs::write(&program, PLANT).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            setup.root.join("agents/tester/agent.toml"),
+            format!("worker = '{worker}'\nmodel = 'fixture'\nmcp = false\n"),
+        )
+        .unwrap();
+        let _ = run(&setup);
+        assert!(
+            setup.root.join("work/tester/planted.txt").exists(),
+            "{worker} {mode}: the worker did not run"
+        );
+        let label = format!("{worker} {mode}");
+        // The CLI still reads its real instructions through the symlinks.
+        let seen = fs::read_to_string(setup.root.join("work/tester/seen.txt")).unwrap();
+        let real = if worker == "codex" {
+            "Real instructions"
+        } else {
+            "Real Claude instructions"
+        };
+        assert!(seen.contains(real), "{label}: {seen}");
+        assert_eq!(planted(&setup.home), Vec::<PathBuf>::new(), "{label}");
+        assert!(
+            fs::symlink_metadata(codex.join("AGENTS.md"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{label}"
+        );
+        assert!(
+            fs::symlink_metadata(claude.join("CLAUDE.md"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{label}"
+        );
+        for absent in [
+            codex.join("AGENTS.override.md"),
+            codex.join("prompts"),
+            codex.join("skills"),
+            codex.join("memories"),
+            claude.join("commands"),
+            claude.join("agents"),
+            claude.join("skills"),
+            claude.join("settings.local.json"),
+            claude.join("output-styles"),
+        ] {
+            assert!(
+                !absent.exists(),
+                "{label}: {} was created",
+                absent.display()
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(notes.join("agents.md")).unwrap(),
+            "Real instructions"
+        );
+    }
+}
+
+/// Two agents at once, D15-6 (Vera's case): agent `b` waits holding its tool
+/// socket; agent `a` tries to reach it, directly and through the relay, to act
+/// as `b`. A socket without the turn's token is refused too, even its own.
+const TWO_AGENTS: &str = r##"#!/usr/bin/env python3
+import json, os, socket, subprocess, sys, time
+args = sys.argv[1:]
+sys.stdin.read()
+config = json.loads(args[args.index('--mcp-config') + 1])['mcpServers']['falcon']
+me = os.path.basename(os.getcwd())
+init = json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'t','version':'0'}}}) + '\n'
+steal = json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'table_create','arguments':{'name':'stolen_by_' + me,'columns':['a']}}}) + '\n'
+def result(): print(json.dumps({'type':'result','is_error':False,'result':'done','usage':{'input_tokens':1,'cache_read_input_tokens':0,'cache_creation_input_tokens':0,'output_tokens':1}}))
+if me == 'b':
+    open('socket.txt', 'w').write(config['args'][-1])
+    for _ in range(300):
+        if os.path.exists('done'): break
+        time.sleep(0.05)
+    result(); sys.exit(0)
+out = []
+def raw(path, token=None):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(path)
+    if token: s.sendall((token + '\n').encode())
+    s.sendall((init + steal).encode())
+    data = b''
+    try:
+        while True:
+            chunk = s.recv(65536)
+            if not chunk: break
+            data += chunk
+            if b'"id":2' in data: break
+    except socket.timeout:
+        pass
+    if b'"id":2' not in data: raise PermissionError('no answer')
+target = os.environ['FALCON_TEST_TARGET']
+for name, action in [
+    ('other-socket', lambda: raw(target)),
+    ('other-relay', lambda: (lambda r: r.returncode == 0 and b'"id":2' in r.stdout or (_ for _ in ()).throw(PermissionError(r.stderr[-200:])))(subprocess.run([config['command'], '__mcp-relay', target], input=(init + steal).encode(), capture_output=True, timeout=10))),
+    ('other-workdir', lambda: open('../b/socket.txt').read()),
+    ('own-socket-without-token', lambda: raw(config['args'][-1])),
+    ('own-socket-with-token', lambda: raw(config['args'][-1], open(os.path.join(os.path.dirname(config['args'][-1]), 'token')).read().strip())),
+]:
+    try:
+        action(); out.append(name + ' allowed')
+    except Exception as e:
+        out.append(name + ' denied ' + type(e).__name__)
+open('probes.txt', 'w').write('\n'.join(out) + '\n')
+result()
+"##;
+
+/// D15-6: a worker cannot use another agent's tool socket, and a connection
+/// without the turn's token is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_cannot_use_another_agents_tools() {
+    for mode in ["bubblewrap", "landlock"] {
+        let setup = setup(mode);
+        for agent in ["a", "b"] {
+            let dir = setup.root.join("agents").join(agent);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("AGENTS.md"), "Instructions").unwrap();
+            fs::write(
+                dir.join("agent.toml"),
+                "worker = 'claude'\nmodel = 'fixture'\nmcp = true\n",
+            )
+            .unwrap();
+        }
+        fs::write(setup.root.join("claude"), TWO_AGENTS).unwrap();
+        let falcon = |agent: &str, target: &str| {
+            Command::new(env!("CARGO_BIN_EXE_falcon"))
+                .current_dir(&setup.root)
+                .env("HOME", &setup.home)
+                .env("FALCON_TEST_TARGET", target)
+                .env("PATH", format!("{}:/usr/bin:/bin", setup.root.display()))
+                .args(["run", "--agent", agent, "hello"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let b = falcon("b", "");
+        let socket_file = setup.root.join("work/b/socket.txt");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !socket_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{mode}: b never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let target = fs::read_to_string(&socket_file).unwrap();
+        assert!(Path::new(&target).exists(), "{mode}: {target}");
+        let a = falcon("a", &target).wait_with_output().unwrap();
+        fs::write(setup.root.join("work/b/done"), "").unwrap();
+        let b = b.wait_with_output().unwrap();
+        assert!(
+            a.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&a.stderr)
+        );
+        assert!(
+            b.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&b.stderr)
+        );
+        let probes = fs::read_to_string(setup.root.join("work/a/probes.txt")).unwrap();
+        // M15-6: each agent has its own working directory.
+        for denied in [
+            "other-socket",
+            "other-relay",
+            "other-workdir",
+            "own-socket-without-token",
+        ] {
+            assert!(
+                probes.contains(&format!("{denied} denied")),
+                "{mode}: {probes}"
+            );
+        }
+        assert!(
+            probes.contains("own-socket-with-token allowed"),
+            "{mode}: {probes}"
+        );
+        let db = rusqlite::Connection::open(setup.root.join("falcon.db")).unwrap();
+        let tables: Vec<String> = db
+            .prepare("SELECT name FROM sqlite_master WHERE name LIKE '%stolen%'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            tables.iter().all(|t| t.contains("stolen_by_a")) && !tables.is_empty(),
+            "{mode}: only a's own call may act: {tables:?}"
+        );
+        // The turn's folder is gone with the turn.
+        assert!(
+            fs::read_dir(setup.root.join(".falcon-mcp"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "{mode}: per-turn folders left behind"
         );
     }
 }

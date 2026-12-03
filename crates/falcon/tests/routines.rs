@@ -102,7 +102,14 @@ fn post(stream: &mut TcpStream, token: &str) -> String {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    write!(stream,"POST /hooks/hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata").unwrap();
+    // One write: `write!` sends the pieces separately, and a server that
+    // answers 503 and closes at once resets the connection under the later
+    // pieces (ECONNRESET on write, seen under load). The answer already sent
+    // stays readable.
+    let request = format!(
+        "POST /hooks/hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+    );
+    let _ = stream.write_all(request.as_bytes());
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
     response

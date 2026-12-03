@@ -191,7 +191,7 @@ fn run(root: &Path) -> Output {
 /// A file in the root, or for the worker's reports in its working directory
 /// (`work/` inside the sandbox).
 fn read(root: &Path, name: &str) -> String {
-    fs::read_to_string(root.join("work").join(name))
+    fs::read_to_string(root.join("work/tester").join(name))
         .or_else(|_| fs::read_to_string(root.join(name)))
         .unwrap_or_default()
 }
