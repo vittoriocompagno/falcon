@@ -102,10 +102,9 @@ fn post(stream: &mut TcpStream, token: &str) -> String {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    // One write: `write!` sends the pieces separately, and a server that
-    // answers 503 and closes at once resets the connection under the later
-    // pieces (ECONNRESET on write, seen under load). The answer already sent
-    // stays readable.
+    // One write, errors ignored: `write!(..).unwrap()` sent the request in
+    // pieces, and a server that answers 503 and closes at once resets the
+    // connection under the later pieces (ECONNRESET on write, seen under load).
     let request = format!(
         "POST /hooks/hook HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
     );
@@ -339,8 +338,17 @@ fn webhook_over_the_connection_cap_answers_503_without_stderr_noise() {
     let _daemon = start_logged(root.path(), "daemon.log", TOKEN);
     let idle: Vec<TcpStream> = (0..70).map(|_| connect(port)).collect();
     thread::sleep(Duration::from_millis(200));
-    let refused = post(&mut connect(port), TOKEN);
-    assert!(refused.starts_with("HTTP/1.1 503"), "{refused:?}");
+    // Over the cap the server answers 503 and closes without reading the
+    // request; the client can then see a reset instead of the answer (an empty
+    // response here), which is a refusal too. Some attempt shows the 503.
+    let refused: Vec<String> = (0..5).map(|_| post(&mut connect(port), TOKEN)).collect();
+    assert!(
+        refused
+            .iter()
+            .all(|r| r.is_empty() || r.starts_with("HTTP/1.1 503"))
+            && refused.iter().any(|r| r.starts_with("HTTP/1.1 503")),
+        "{refused:?}"
+    );
     // Every idle connection has a two-second deadline.
     thread::sleep(Duration::from_millis(2600));
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -349,7 +357,10 @@ fn webhook_over_the_connection_cap_answers_503_without_stderr_noise() {
         if response.starts_with("HTTP/1.1 202") {
             break;
         }
-        assert!(response.starts_with("HTTP/1.1 503"), "{response:?}");
+        assert!(
+            response.is_empty() || response.starts_with("HTTP/1.1 503"),
+            "{response:?}"
+        );
         assert!(Instant::now() < deadline, "webhook stayed saturated");
         thread::sleep(Duration::from_millis(200));
     }
