@@ -489,3 +489,64 @@ fn nested_delegation_answers_the_lead_after_the_sub_delegation() {
         ]
     );
 }
+
+/// A delegated task the attempt cap gives up on (the daemon died while it ran)
+/// still closes its delegation and wakes the lead.
+#[test]
+fn lead_is_woken_when_the_delegated_task_runs_out_of_attempts() {
+    let root = root(
+        "",
+        &[
+            ("capofila", "lead turn done", 0),
+            ("specialista", "never delivered", 60_000),
+        ],
+    );
+    // One attempt only, and a lease of one second.
+    let config = fs::read_to_string(root.path().join("falcon.toml")).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        format!("lease_seconds = 1\nmax_attempts = 1\n{config}"),
+    )
+    .unwrap();
+    let db = db(&root);
+    let mut lead = Session::start(root.path(), "capofila");
+    let (text, error) = lead.delegate("specialista", "Wait for the slow answer.");
+    assert!(!error, "{text}");
+    let id = delegation_id(&text);
+
+    // The daemon starts the specialist's task and dies in the middle of it.
+    let mut daemon = Daemon::start(root.path());
+    wait_for(
+        &db,
+        "the specialist task",
+        "SELECT status = 'running' FROM tasks WHERE agent = 'specialista'",
+    );
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    // The lease expires; the next daemon finds the task out of attempts.
+    thread::sleep(Duration::from_millis(1500));
+    let _daemon = Daemon::start(root.path());
+
+    wait_for(
+        &db,
+        "the wake-up of the lead",
+        "SELECT count(*) = 1 AND min(status = 'completed') FROM tasks WHERE agent = 'capofila'",
+    );
+    let (status, outcome): (String, String) = db
+        .query_row(
+            "SELECT status, outcome FROM delegations WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(outcome, "The task ended without a response.");
+    let wake: String = db
+        .query_row(
+            "SELECT prompt FROM tasks WHERE agent = 'capofila'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(wake.contains("is failed"), "{wake}");
+}
