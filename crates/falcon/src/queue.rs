@@ -136,6 +136,9 @@ fn wake_delegations(root: &Path, tasks: &[i64]) {
         if let Err(error) = crate::delegation::on_task_finished(root, *id) {
             eprintln!("falcon: task {id}: delegation wake-up failed: {error}");
         }
+        if let Err(error) = crate::channels::on_task_finished(root, *id) {
+            eprintln!("falcon: task {id}: channel post failed: {error}");
+        }
     }
 }
 

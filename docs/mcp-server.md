@@ -78,6 +78,23 @@ max_delegations_per_task = 5   # at least 1; 5 when the section or key is missin
 
 State lives in the `delegations` table of the Falcon database: sender (the owner), recipient, brief, depth, the sender's task and the task that started the exchange, the specialist's task, status (`open`, `completed`, `failed`), reply, outcome and the wake-up task.
 
+## Channels
+
+With the `plane` feature, channels are declared in `falcon.toml`:
+
+```toml
+[channels.team]
+lead = "capo"
+members = ["spec", "terzo"]
+max_turns_per_message = 10   # agent turns one user message can start; at least 1
+```
+
+`falcon channel post team "<text>"` posts as the user; `falcon channel log team [count]` prints the latest messages. A message wakes only the agents it addresses with `@name` (the lead when the user mentions nobody); the others get nothing. Each addressed agent gets one queued task whose prompt holds the roster, a summary (how many earlier messages, the last 5 cut to 120 characters each) and the message itself, never the whole history. When the task completes, its response is posted to the channel without waking anyone.
+
+Tools, for members only: `channel_post(channel, text)` posts as the agent and wakes the agents it mentions; mentions made during a channel turn count against `max_turns_per_message` of the user message the exchange started from. `channel_history(channel, before, limit)` returns earlier messages, oldest first, at most 50 per call (20 by default) and about 2,000 tokens (8,000 bytes), with the `before` id for the next page.
+
+Measured with Falcon's estimate of four bytes per token (`tests/channels.rs`, about 130-word messages): with 10, 50 and 200 earlier messages the turn prompt is 261, 262 and 264 tokens; the same prompt with the full history would be 1,149, 4,948 and 19,432 tokens.
+
 ## Adding a tool
 
 Add an entry to `TOOLS` in `crates/falcon/src/mcp.rs`: name, one-line summary, description, input schema and a call function `fn(&Context, &Value) -> Result<String, String>`. With `extra: true` the tool stays hidden until `tools_open` reveals it; the output cap applies to tools other than the bounded `output_read` reader.

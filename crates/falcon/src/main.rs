@@ -1,3 +1,5 @@
+#[cfg(feature = "plane")]
+mod channels;
 #[cfg(feature = "core")]
 mod core;
 #[cfg(feature = "plane")]
@@ -93,6 +95,11 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         [cmd] if cmd == "compact" => worker_loop::compact(std::path::Path::new(".")),
         #[cfg(feature = "telegram")]
         [cmd, rest @ ..] if cmd == "telegram" => telegram::main(std::path::Path::new("."), rest),
+        #[cfg(feature = "plane")]
+        [cmd, rest @ ..] if cmd == "channel" => {
+            print!("{}", channels::command(std::path::Path::new("."), rest)?);
+            Ok(())
+        }
         #[cfg(feature = "core")]
         [cmd] if cmd == "daemon" => queue::daemon(std::path::Path::new(".")),
         #[cfg(feature = "core")]
