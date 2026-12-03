@@ -32,6 +32,7 @@ pub(crate) fn run(
     }
     Ok(Response {
         text: fixture.response,
+        error: None,
         usage: vec![Usage {
             input: fixture.input,
             cache_read: fixture.cache_read,

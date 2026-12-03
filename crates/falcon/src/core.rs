@@ -27,6 +27,7 @@ struct Agent {
 pub(crate) struct Response {
     pub text: String,
     pub usage: Vec<Usage>,
+    pub error: Option<String>,
 }
 
 pub(crate) struct Usage {
@@ -104,9 +105,14 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
         for usage in &response.usage {
             tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", params![task_id, turn_id, agent_name, agent.worker, agent.model, usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported])?;
         }
+        let status = if response.error.is_some() {
+            "failed"
+        } else {
+            "completed"
+        };
         tx.execute(
-            "UPDATE tasks SET status = 'completed' WHERE id = ?1",
-            [task_id],
+            "UPDATE tasks SET status = ?1 WHERE id = ?2",
+            params![status, task_id],
         )?;
         tx.commit()?;
         Ok(())
@@ -117,6 +123,9 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
             [task_id],
         )?;
         return Err(error);
+    }
+    if let Some(error) = response.error {
+        return Err(error.into());
     }
     Ok(response.text)
 }

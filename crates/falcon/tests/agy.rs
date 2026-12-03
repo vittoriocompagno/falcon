@@ -109,3 +109,52 @@ fn missing_step_usage_does_not_invent_ledger_data() {
         "failed"
     );
 }
+
+#[test]
+fn failed_turn_preserves_usage_already_reported() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let agent = root.join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.join("falcon.toml"),
+        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    let fake = root.join("fake-agy");
+    fs::write(&fake, r##"#!/bin/sh
+cat <<'EOF'
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","usage":{"input_tokens":120,"output_tokens":8,"cache_read_tokens":20}}}
+{"event":"result","result":{"status":"ERROR","response":"","error":"quota reached"}}
+EOF
+exit 3
+"##).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        format!(
+            "worker = 'agy'\nmodel = 'fixture'\nbinary = '{}'\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root)
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("quota reached"));
+    let db = Connection::open(root.join("falcon.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT status FROM tasks", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "failed"
+    );
+    assert_eq!(
+        db.query_row("SELECT input FROM ledger", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        120
+    );
+}
