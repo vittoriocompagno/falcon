@@ -19,7 +19,7 @@ telegram = ["core", "dep:teloxide", "dep:tokio", "dep:url", "dep:serde_json"]
 browser = []
 websearch = []
 voice = []
-twig = []
+twig = ["core", "dep:serde_json"]
 sandbox = []
 
 [dependencies]

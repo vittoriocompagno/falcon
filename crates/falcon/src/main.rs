@@ -14,6 +14,8 @@ mod telegram;
 mod telegram_progress;
 #[cfg(feature = "core")]
 mod tokens;
+#[cfg(feature = "twig")]
+mod twig;
 #[cfg(feature = "worker-agy")]
 mod worker_agy;
 #[cfg(feature = "worker-claude")]
@@ -44,6 +46,9 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
     }
+    // Before any thread starts: secrets from keytwig, so the loop key can be one of them.
+    #[cfg(feature = "twig")]
+    twig::prepare(std::path::Path::new("."))?;
     // Before any thread starts: no command-line worker may inherit the loop API key.
     #[cfg(feature = "worker-loop")]
     worker_loop::capture_key(std::path::Path::new("."));
