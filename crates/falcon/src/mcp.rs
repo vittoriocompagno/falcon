@@ -5,11 +5,13 @@
 //! through `tools_open`. Results larger than the output cap are saved to a file.
 
 use std::{
+    cell::RefCell,
     error::Error,
     fs,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,6 +26,8 @@ const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "
 const DEFAULT_OUTPUT_CAP_TOKENS: usize = 8_000;
 /// Token estimate: one token per four bytes of UTF-8 text, rounded up.
 const BYTES_PER_TOKEN: usize = 4;
+/// Maximum JSON-RPC input line size, excluding the newline.
+const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Bytes of a capped result returned inline before the file path.
 const EXCERPT_BYTES: usize = 1_500;
 /// Longest skill description kept in the skill index, in characters.
@@ -40,6 +44,7 @@ struct Config {
 /// What a tool call sees.
 struct Context {
     skills: Option<PathBuf>,
+    output_dir: PathBuf,
 }
 
 /// A tool result: text for the model, or an error message shown as a tool error.
@@ -69,6 +74,16 @@ const TOOLS: &[Tool] = &[
         extra: false,
     },
     Tool {
+        name: "output_read",
+        summary: "read a saved output by id and byte offset",
+        description: |_| {
+            "Read the next chunk of a saved output. Use the file name as id and the returned next_offset until eof.".into()
+        },
+        schema: || json!({"type":"object", "properties":{"id":{"type":"string"}, "offset":{"type":"integer", "minimum":0}}, "required":["id","offset"]}),
+        call: output_read,
+        extra: true,
+    },
+    Tool {
         name: "skill_file",
         summary: "read another file of a skill",
         description: |_| "Read a file inside a skill folder, e.g. one its SKILL.md links.".into(),
@@ -95,13 +110,16 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     crate::core::single_component(agent)?;
     let root = root.canonicalize()?;
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    clean_old_outputs(&root.join(OUTPUT_DIR));
     let mut server = Server {
         context: Context {
             skills: config.skills_dir.map(|dir| resolve(&root, &dir)),
+            output_dir: root.join(OUTPUT_DIR),
         },
         output: Output {
             dir: root.join(OUTPUT_DIR),
             agent: agent.clone(),
+            owned: RefCell::new(Vec::new()),
             cap_bytes: config
                 .mcp_output_cap_tokens
                 .unwrap_or(DEFAULT_OUTPUT_CAP_TOKENS)
@@ -109,16 +127,23 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         },
         opened: Vec::new(),
     };
-    let stdin = io::stdin().lock();
+    let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    for line in stdin.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    while let Some((oversized, line)) = read_frame(&mut stdin)? {
+        if !oversized && line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let replies = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => server.handle(&message),
-            Err(_) => vec![error_reply(Value::Null, -32700, "parse error")],
+        let replies = if oversized {
+            vec![error_reply(
+                Value::Null,
+                -32700,
+                "input line exceeds 4 MiB limit",
+            )]
+        } else {
+            match serde_json::from_slice::<Value>(&line) {
+                Ok(message) => server.handle(&message),
+                Err(_) => vec![error_reply(Value::Null, -32700, "parse error")],
+            }
         };
         for reply in replies {
             writeln!(stdout, "{reply}")?;
@@ -126,6 +151,34 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         stdout.flush()?;
     }
     Ok(())
+}
+
+/// Consume at most one line, discarding excess bytes until its newline.
+fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<(bool, Vec<u8>)>> {
+    let mut line = Vec::new();
+    let mut oversized = false;
+    let mut seen = false;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(seen.then_some((oversized, line)));
+        }
+        seen = true;
+        let end = buffer.iter().position(|b| *b == b'\n');
+        let count = end.unwrap_or(buffer.len());
+        if !oversized {
+            if line.len().saturating_add(count) > MAX_INPUT_BYTES {
+                oversized = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&buffer[..count]);
+            }
+        }
+        reader.consume(count + usize::from(end.is_some()));
+        if end.is_some() {
+            return Ok(Some((oversized, line)));
+        }
+    }
 }
 
 /// `~` and `~/x` expand to the home folder; relative paths start at the Falcon root.
@@ -189,8 +242,13 @@ impl Server {
                     .find(|t| t.name == name && (!t.extra || self.opened.contains(&t.name)))
                 {
                     Some(tool) => {
-                        let outcome = (tool.call)(&self.context, arguments)
-                            .and_then(|text| self.output.cap(tool.name, text));
+                        let outcome = (tool.call)(&self.context, arguments).and_then(|text| {
+                            if tool.name == "output_read" {
+                                Ok(text)
+                            } else {
+                                self.output.cap(tool.name, text)
+                            }
+                        });
                         tool_result(outcome)
                     }
                     None => return vec![error_reply(id, -32602, &format!("unknown tool: {name}"))],
@@ -275,6 +333,7 @@ struct Output {
     dir: PathBuf,
     agent: String,
     cap_bytes: usize,
+    owned: RefCell<Vec<PathBuf>>,
 }
 
 impl Output {
@@ -295,9 +354,39 @@ impl Output {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&self.dir)
-            .and_then(|()| fs::write(&path, &text))
-            .map_err(|e| format!("output over the cap and not saved: {e}"))?;
+        let save = || -> io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&self.dir)?;
+                if fs::symlink_metadata(&self.dir)?.file_type().is_symlink() {
+                    return Err(io::Error::other("output directory is a symlink"));
+                }
+                fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)?;
+                self.owned.borrow_mut().push(path.clone());
+                file.write_all(text.as_bytes())?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(&self.dir)?;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                self.owned.borrow_mut().push(path.clone());
+                file.write_all(text.as_bytes())?;
+            }
+            Ok(())
+        };
+        save().map_err(|e| format!("output over the cap and not saved: {e}"))?;
         let mut end = EXCERPT_BYTES;
         while !text.is_char_boundary(end) {
             end -= 1;
@@ -309,6 +398,52 @@ impl Output {
             text.len().div_ceil(BYTES_PER_TOKEN),
             path.display()
         ))
+    }
+}
+
+/// Remove only our aged output files; active and unrelated files are left alone.
+fn clean_old_outputs(dir: &Path) {
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".txt")) else {
+            continue;
+        };
+        let mut parts = name.rsplitn(4, '-');
+        if !parts
+            .by_ref()
+            .take(3)
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            || parts.next().is_none()
+        {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_file()
+            && meta
+                .modified()
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age >= Duration::from_secs(24 * 60 * 60))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        for path in self.owned.get_mut().drain(..) {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -333,6 +468,63 @@ fn inside(base: &Path, relative: &str) -> std::result::Result<PathBuf, String> {
     }
 }
 
+fn output_read(context: &Context, arguments: &Value) -> Outcome {
+    let id = argument(arguments, "id")?;
+    if !matches!(
+        Path::new(id).components().collect::<Vec<_>>().as_slice(),
+        [Component::Normal(_)]
+    ) {
+        return Err("invalid output id".into());
+    }
+    let dir_meta = fs::symlink_metadata(&context.output_dir)
+        .map_err(|e| format!("output directory unavailable: {e}"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("invalid output directory".into());
+    }
+    let offset = arguments["offset"]
+        .as_u64()
+        .ok_or("offset must be a non-negative integer")?;
+    let path = inside(&context.output_dir, id)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("cannot open output: {e}"))?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if offset > size {
+        return Err("offset exceeds output size".into());
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = vec![0; ((size - offset).min(30_000)) as usize];
+    file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() && offset + (bytes.len() as u64) < size => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|e| e.to_string())?
+        }
+        Err(_) => return Err("output is not UTF-8 or offset is not a character boundary".into()),
+    };
+    let mut end = text.len();
+    loop {
+        let next = offset + end as u64;
+        let result =
+            json!({"content": &text[..end], "next_offset": next, "eof": next == size}).to_string();
+        if result.len() <= 32_000 {
+            return Ok(result);
+        }
+        end /= 2;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+}
+
 fn skills_dir(context: &Context) -> std::result::Result<&Path, String> {
     context
         .skills
@@ -343,7 +535,8 @@ fn skills_dir(context: &Context) -> std::result::Result<&Path, String> {
 fn skill_load(context: &Context, arguments: &Value) -> Outcome {
     let name = argument(arguments, "name")?;
     let skill = inside(skills_dir(context)?, name)?;
-    fs::read_to_string(skill.join("SKILL.md")).map_err(|_| format!("no skill named {name}"))
+    let path = inside(&skill, "SKILL.md")?;
+    fs::read_to_string(path).map_err(|_| format!("no skill named {name}"))
 }
 
 fn skill_file(context: &Context, arguments: &Value) -> Outcome {
@@ -367,10 +560,16 @@ fn skill_index(context: &Context) -> String {
             .collect();
         names.sort();
         for name in names {
+            if name.chars().any(char::is_control) {
+                continue;
+            }
             let Ok(skill) = inside(dir, &name) else {
                 continue;
             };
-            let Ok(text) = fs::read_to_string(skill.join("SKILL.md")) else {
+            let Ok(path) = inside(&skill, "SKILL.md") else {
+                continue;
+            };
+            let Ok(text) = fs::read_to_string(path) else {
                 continue;
             };
             lines.push(format!("- {name}: {}", short(&description(&text))));

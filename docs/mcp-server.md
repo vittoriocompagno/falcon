@@ -19,7 +19,7 @@ The worker CLI starts the server itself as `falcon __mcp --root <falcon root> --
 | `skill_load(name)` | One sentence plus the skill index: one line per top-level folder of `skills_dir` that has a `SKILL.md`, `- <name>: <description>`, the front-matter `description` cut to 80 characters. Returns that `SKILL.md`. Nested skills load as `group/name`; a group's `SKILL.md` lists them, so the index stays one layer deep. |
 | `tools_open(name)` | Lists the hidden extra tools with a short summary each. Opening one adds it to `tools/list` and sends `notifications/tools/list_changed`. Absent when nothing is hidden. |
 
-Extra tool today: `skill_file(skill, file)`, which reads another file of a skill folder (for files a `SKILL.md` links).
+Extra tools: `skill_file(skill, file)`, which reads a linked file in a skill folder, and `output_read(id, offset)`, which reads a saved output by file name and byte offset. Open each through `tools_open` before calling it.
 
 With `~/skills` (14 top-level groups at the time of writing) the `skill_load` description is 1,413 bytes and `tools_open` 72 bytes; Claude's `/context` estimates 534 and 72 tokens. The index sits in the tool description rather than in the server `instructions`: the same index as instructions measured 644 tokens in `/context` against 606 for the two tool descriptions.
 
@@ -27,11 +27,15 @@ Skills are read in place from `skills_dir`; nothing is copied into the Falcon ro
 
 ## Long output
 
-A tool result over the cap is written to `<falcon root>/mcp-output/<agent>-<tool>-<millis>-<pid>-<n>.txt`. The tool returns the first 1,500 bytes, then the size in bytes and estimated tokens and the file path. Tokens are estimated as bytes / 4, rounded up; this is an estimate, not the model tokenizer. The folder is outside `agents/` and never inside `.claude/` or `.codex/`. Falcon does not delete these files.
+Outputs above the configured cap are saved in `mcp-output/` inside the Falcon root, with an excerpt and path returned to the worker. Use `tools_open("output_read")`, pass the file name as `id` and `offset: 0`, and follow `next_offset` until `eof`. Each chunk contains at most 30,000 UTF-8 bytes and stays below the default 8,000-token estimate (four bytes per token). Offsets are byte offsets, and must lie on UTF-8 character boundaries. Only files within the output directory can be read.
+
+On Unix the output directory is private (0700) and files are private (0600). The server removes the files it created when its session ends normally. On each new session it also removes generated output files older than 24 hours, covering crashes and forced termination. Recent files and unrelated files are left alone.
+
+JSON-RPC input is limited to 4 MiB per line, excluding the newline. Oversized lines and invalid UTF-8 produce a parse error; the server remains available for the next message.
 
 ## Adding a tool
 
-Add an entry to `TOOLS` in `crates/falcon/src/mcp.rs`: name, one-line summary, description, input schema and a call function `fn(&Context, &Value) -> Result<String, String>`. With `extra: true` the tool stays hidden until `tools_open` reveals it; the output cap applies to every tool.
+Add an entry to `TOOLS` in `crates/falcon/src/mcp.rs`: name, one-line summary, description, input schema and a call function `fn(&Context, &Value) -> Result<String, String>`. With `extra: true` the tool stays hidden until `tools_open` reveals it; the output cap applies to tools other than the bounded `output_read` reader.
 
 ## Workers
 
