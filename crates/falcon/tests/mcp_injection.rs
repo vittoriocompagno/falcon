@@ -103,7 +103,8 @@ fn claude_session_gets_the_falcon_server_when_enabled() {
 
     let args = fs::read_to_string(root.path().join("arguments.txt")).unwrap();
     let tools = fs::read_to_string(root.path().join("tools.txt")).unwrap();
-    assert_eq!(tools, "skill_load\ntools_open");
+    assert!(tools.lines().any(|line| line == "skill_load"), "{tools}");
+    assert!(tools.lines().any(|line| line == "tools_open"), "{tools}");
     let lines: Vec<&str> = args.lines().collect();
     assert!(lines.contains(&"--strict-mcp-config"), "{args}");
     assert!(lines.contains(&"--restricted"), "{args}");
@@ -180,6 +181,7 @@ send({{'method':'turn/completed','params':{{'threadId':'t1','turn':{{'id':'turn1
     run_falcon(root.path());
 
     let tools = fs::read_to_string(root.path().join("tools.txt")).unwrap();
-    assert_eq!(tools, "skill_load\ntools_open");
+    assert!(tools.lines().any(|line| line == "skill_load"), "{tools}");
+    assert!(tools.lines().any(|line| line == "tools_open"), "{tools}");
     assert!(!root.path().join(".codex").exists());
 }

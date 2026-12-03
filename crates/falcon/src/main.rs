@@ -14,6 +14,8 @@ mod telegram;
 mod telegram_progress;
 #[cfg(feature = "core")]
 mod tokens;
+#[cfg(feature = "websearch")]
+mod websearch;
 #[cfg(feature = "worker-agy")]
 mod worker_agy;
 #[cfg(feature = "worker-claude")]
