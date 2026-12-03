@@ -22,6 +22,29 @@ struct Agent {
     response_file: PathBuf,
 }
 
+pub(crate) struct WorkerResult {
+    pub worker: String,
+    pub model: String,
+    pub response: Response,
+}
+
+pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Result<WorkerResult> {
+    let mut parts = Path::new(agent_name).components();
+    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+        return Err("agent name must be a single path component".into());
+    }
+    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    let dir = root.join(config.agents_dir).join(agent_name);
+    let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
+    let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
+    let response = invoke(&agent, &dir, &instructions, prompt)?;
+    Ok(WorkerResult {
+        worker: agent.worker,
+        model: agent.model,
+        response,
+    })
+}
+
 pub(crate) struct Response {
     pub text: String,
     pub input: i64,
