@@ -48,7 +48,6 @@ pub(crate) struct Context {
     /// The agent whose session this server serves.
     pub(crate) agent: String,
     /// The task the session works on, when the worker passed `--task`.
-    #[cfg_attr(not(feature = "plane"), allow(dead_code))]
     pub(crate) task: Option<i64>,
     skills: Option<PathBuf>,
     output_root: PathBuf,
@@ -706,7 +705,7 @@ fn short(line: &str) -> String {
 
 /// Tools of the optional modules, in registration order.
 fn module_tools() -> impl Iterator<Item = &'static Tool> {
-    let tools = std::iter::empty();
+    let tools = crate::approvals::tools().iter();
     #[cfg(feature = "plane")]
     let tools = tools.chain(crate::delegation::tools());
     #[cfg(feature = "websearch")]
