@@ -42,6 +42,7 @@ pub(crate) fn run(
             .quota_exhausted
             .then(|| "fake worker quota exhausted".to_owned()),
         quota_exhausted: fixture.quota_exhausted,
+        overage: false,
         usage: vec![Usage {
             input: fixture.input,
             cache_read: fixture.cache_read,

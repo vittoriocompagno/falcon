@@ -343,10 +343,114 @@ fn daemon_fails_over_and_status_shows_the_switch() {
     let mut lines = text.lines();
     assert_eq!(
         lines.next().unwrap(),
-        "task\tagent\tstatus\tattempts\tworker\tfailover"
+        "task\tagent\tstatus\tattempts\tworker\tfailover\toverage"
     );
     assert_eq!(
         lines.next().unwrap(),
-        "1\ttester\tcompleted\t1\tfake/backup-0\tclaude/haiku quota"
+        "1\ttester\tcompleted\t1\tfake/backup-0\tclaude/haiku quota\t-"
     );
+}
+
+#[test]
+fn invalid_failover_worker_is_rejected_before_first_worker_runs() {
+    let setup = Setup::new(
+        "worker='fake'\nmodel='fake'\nresponse_file='fallback0.toml'",
+        &[BACKUP],
+    );
+    let path = setup.path().join("agents/tester/agent.toml");
+    let toml = fs::read_to_string(&path).unwrap().replace(
+        "worker='fake'\nmodel='backup-0'",
+        "worker='nope'\nmodel='backup-0'",
+    );
+    fs::write(path, toml).unwrap();
+    let out = setup.run();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("worker unavailable: nope"));
+    if setup.path().join("falcon.db").exists() {
+        assert!(setup.turns().is_empty());
+    }
+}
+
+#[test]
+fn claude_quota_without_result_fails_over() {
+    let setup = Setup::new("worker='claude'\nmodel='haiku'", &[BACKUP]);
+    setup.script("claude", "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\"}}'\nexit 1\n");
+    let out = setup.run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "from backup");
+    assert_eq!(setup.turns()[0].2, 1);
+}
+
+#[test]
+fn claude_paid_overage_is_in_ledger_stderr_and_status() {
+    let setup = Setup::new("worker='claude'\nmodel='haiku'", &[]);
+    setup.script("claude", r##"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":true}}'
+printf '%s\n' '{"type":"result","is_error":false,"result":"ok","usage":{"input_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}'
+"##);
+    let out = setup.run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("overage"));
+    let flag: i64 = setup
+        .db()
+        .query_row("SELECT overage FROM ledger", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(flag, 1);
+    let status = setup.falcon(&["status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("overage"));
+}
+
+#[test]
+fn daemon_rejects_unknown_failover_at_startup() {
+    let setup = Setup::new(
+        "worker='fake'\nmodel='fake'\nresponse_file='fallback0.toml'",
+        &[BACKUP],
+    );
+    let path = setup.path().join("agents/tester/agent.toml");
+    let toml = fs::read_to_string(&path).unwrap().replace(
+        "worker='fake'\nmodel='backup-0'",
+        "worker='nope'\nmodel='backup-0'",
+    );
+    fs::write(path, toml).unwrap();
+    let mut daemon = setup
+        .falcon(&["daemon"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while daemon.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    if daemon.try_wait().unwrap().is_none() {
+        daemon.kill().unwrap();
+        let _ = daemon.wait();
+        panic!("daemon did not reject invalid configuration");
+    }
+    let out = daemon.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("worker unavailable: nope"));
+}
+
+#[test]
+fn claude_overage_is_recorded_if_worker_ends_without_result() {
+    let setup = Setup::new("worker='claude'\nmodel='haiku'", &[]);
+    setup.script("claude", "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"isUsingOverage\":true}}'\nexit 1\n");
+    let out = setup.run();
+    assert!(!out.status.success());
+    let flag: i64 = setup
+        .db()
+        .query_row("SELECT overage FROM turns", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(flag, 1);
+    let status = setup.falcon(&["status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("overage"));
 }

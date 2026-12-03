@@ -68,12 +68,20 @@ pub(crate) fn run(
     });
     let mut result = None;
     let mut limit_reached = false;
+    let mut overage = false;
     while let Some(line) = worker.next_line()? {
         if line.trim().is_empty() {
             continue;
         }
         let event: serde_json::Value = serde_json::from_str(&line)?;
         limit_reached |= is_limit_event(&event);
+        if !overage
+            && (event["rate_limit_info"]["isUsingOverage"] == true
+                || event["isUsingOverage"] == true)
+        {
+            overage = true;
+            eprintln!("falcon: warning: Claude reports paid overage usage");
+        }
         if event.get("type").and_then(|v| v.as_str()) == Some("result") {
             if result.is_some() {
                 return Err("Claude emitted multiple result events".into());
@@ -83,6 +91,19 @@ pub(crate) fn run(
     }
     let output = worker.finish();
     let stderr = &output.stderr;
+    if result.is_none() && (limit_reached || overage) {
+        return Ok(Response {
+            text: String::new(),
+            model: None,
+            usage: Vec::new(),
+            error: Some(format!(
+                "Claude ended without result ({}){stderr}",
+                output.describe()
+            )),
+            quota_exhausted: limit_reached,
+            overage,
+        });
+    }
     let result = result.ok_or_else(|| {
         io::Error::other(format!(
             "Claude result event missing ({}){stderr}",
@@ -118,6 +139,7 @@ pub(crate) fn run(
         text: result.result,
         model: None,
         quota_exhausted: limit_reached && error.is_some(),
+        overage,
         error,
         usage: vec![LedgerUsage {
             input,

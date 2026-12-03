@@ -75,7 +75,8 @@ pub(crate) fn status(root: &Path) -> Result<String> {
            (SELECT group_concat(worker || '/' || model || ' quota', ', ') FROM
               (SELECT worker, model FROM turns
                  WHERE task_id = t.id AND superseded = 0 AND quota_exhausted = 1
-                 ORDER BY id))
+                 ORDER BY id)),
+           EXISTS(SELECT 1 FROM turns WHERE task_id = t.id AND overage = 1)
          FROM tasks t ORDER BY t.id",
     )?;
     let rows = q.query_map([], |r| {
@@ -86,23 +87,26 @@ pub(crate) fn status(root: &Path) -> Result<String> {
             r.get::<_, i64>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<String>>(5)?,
+            r.get::<_, bool>(6)?,
         ))
     })?;
-    let mut out = String::from("task\tagent\tstatus\tattempts\tworker\tfailover\n");
+    let mut out = String::from("task\tagent\tstatus\tattempts\tworker\tfailover\toverage\n");
     use std::fmt::Write;
     for row in rows {
-        let (id, agent, state, attempts, worker, failover) = row?;
+        let (id, agent, state, attempts, worker, failover, overage) = row?;
         let worker = worker.as_deref().unwrap_or("-");
         let failover = failover.as_deref().unwrap_or("-");
+        let overage = if overage { "overage" } else { "-" };
         writeln!(
             out,
-            "{id}\t{agent}\t{state}\t{attempts}\t{worker}\t{failover}"
+            "{id}\t{agent}\t{state}\t{attempts}\t{worker}\t{failover}\t{overage}"
         )?;
     }
     Ok(out)
 }
 
 pub(crate) fn daemon(root: &Path) -> Result<()> {
+    crate::core::validate_agents(root)?;
     let config: QueueConfig = toml::from_str(&std::fs::read_to_string(root.join("falcon.toml"))?)?;
     let lease = config.lease_seconds;
     if !(1..=3600).contains(&lease) {
