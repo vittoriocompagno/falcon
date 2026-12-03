@@ -13,6 +13,9 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
+/// `[websearch]` line that lets `web_open` read the loopback test servers.
+const LOCAL: &str = "web_open_allow_private = true\n";
+
 /// Name of the variable the tests use for the Tavily key.
 const KEY_ENV: &str = "FALCON_TEST_TAVILY_KEY";
 
@@ -443,7 +446,7 @@ fn open_page(root: &Path, url: &str) -> Value {
 #[test]
 fn web_open_extracts_the_article() {
     let (url, _) = serve(vec![(200, "text/html; charset=utf-8", article(6))]);
-    let root = root("");
+    let root = root(LOCAL);
     let reply = open_page(root.path(), &format!("{url}/post"));
     assert!(!is_error(&reply), "{reply}");
     let output = text(&reply);
@@ -464,7 +467,7 @@ fn web_open_extracts_the_article() {
 #[test]
 fn web_open_stays_within_4000_tokens() {
     let (url, _) = serve(vec![(200, "text/html", article(400))]);
-    let root = root("");
+    let root = root(LOCAL);
     let reply = open_page(root.path(), &url);
     assert!(!is_error(&reply), "{reply}");
     let output = text(&reply);
@@ -483,7 +486,7 @@ fn web_open_falls_back_to_page_text() {
     let page =
         "<html><head><style>p { color: red }</style></head><body><p>Short note.</p></body></html>";
     let (url, _) = serve(vec![(200, "text/html", page.into())]);
-    let root = root("");
+    let root = root(LOCAL);
     let reply = open_page(root.path(), &url);
     assert!(!is_error(&reply), "{reply}");
     let output = text(&reply);
@@ -493,7 +496,7 @@ fn web_open_falls_back_to_page_text() {
 
 #[test]
 fn web_open_errors_are_readable() {
-    let root = root("");
+    let root = root(LOCAL);
     let reply = open_page(root.path(), "file:///etc/passwd");
     assert!(is_error(&reply), "{reply}");
     assert!(text(&reply).contains("http"), "{reply}");
@@ -513,4 +516,61 @@ fn web_open_errors_are_readable() {
     let reply = open_page(root.path(), &pdf);
     assert!(is_error(&reply), "{reply}");
     assert!(text(&reply).contains("application/pdf"), "{reply}");
+}
+
+/// Filter of `web_open`: by default it refuses the loopback page in every
+/// spelling and never connects; `web_open_allow_private = true` opens it.
+#[test]
+fn web_open_refuses_internal_addresses_unless_allowed() {
+    let (url, seen) = serve(vec![(
+        200,
+        "text/html",
+        "<p>INTERNAL-ONLY-DATA token=abc</p>".into(),
+    )]);
+    let port = url.rsplit(':').next().unwrap().to_owned();
+    let refused = root("");
+    for target in [
+        format!("{url}/"),
+        format!("http://localhost:{port}/"),
+        format!("http://2130706433:{port}/"),
+        format!("http://0x7f.1:{port}/"),
+        format!("http://[::1]:{port}/"),
+        format!("http://[::ffff:127.0.0.1]:{port}/"),
+        "http://10.0.0.1/".into(),
+        "http://192.168.1.1/".into(),
+        "http://169.254.169.254/latest/meta-data/".into(),
+        "http://[fe80::1]/".into(),
+        "http://[fd00::1]/".into(),
+        "http://0.0.0.0/".into(),
+    ] {
+        let reply = open_page(refused.path(), &target);
+        assert!(is_error(&reply), "{target}: {reply}");
+        let message = text(&reply);
+        assert!(
+            message.contains("refused") && message.contains("web_open_allow_private"),
+            "{target}: {message}"
+        );
+        assert!(!message.contains("INTERNAL-ONLY-DATA"), "{message}");
+    }
+    assert!(
+        seen.recv_timeout(Duration::from_millis(200)).is_err(),
+        "a refused page is never requested"
+    );
+
+    let allowed = root(LOCAL);
+    let reply = open_page(allowed.path(), &format!("{url}/"));
+    assert!(!is_error(&reply), "{reply}");
+    assert!(text(&reply).contains("INTERNAL-ONLY-DATA"), "{reply}");
+}
+
+/// The filter is about `web_open` only: a local SearXNG, the configured search
+/// backend, stays reachable with the default setting.
+#[test]
+fn web_search_reaches_a_local_searxng_with_the_filter_on() {
+    let (url, _) = serve(vec![json_reply(searxng_results(1))]);
+    let root = root(&format!("searxng_url = '{url}'\n"));
+    let mut server = Server::start(root.path(), None);
+    let reply = server.search("falcon");
+    assert!(!is_error(&reply), "{reply}");
+    assert!(text(&reply).contains("SearX result 0"), "{reply}");
 }
