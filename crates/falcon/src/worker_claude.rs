@@ -30,27 +30,45 @@ pub(crate) fn run(
     instructions: &str,
     prompt: &str,
     timeout: u64,
+    mcp: Option<&crate::core::McpServer>,
 ) -> Result<Response, Box<dyn Error>> {
+    // Without Falcon's server, safe mode turns off every user customization. Safe
+    // mode also drops `--mcp-config` servers, so with the server Falcon uses
+    // restricted mode instead: no user/project settings, plugins or CLAUDE.md,
+    // and `--strict-mcp-config` keeps any other MCP server out.
+    let (mode, mcp_config) = match mcp {
+        Some(server) => (
+            "--restricted",
+            serde_json::json!({"mcpServers":{"falcon":{"type":"stdio","command":server.command,"args":server.args}}})
+                .to_string(),
+        ),
+        None => ("--safe-mode", r#"{"mcpServers":{}}"#.to_owned()),
+    };
     let mut command = crate::supervisor::command(std::path::Path::new("claude"), timeout)?;
+    command.args([
+        "-p",
+        "--model",
+        model,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        mode,
+        "--no-session-persistence",
+        "--system-prompt",
+        instructions,
+        "--strict-mcp-config",
+        "--mcp-config",
+        &mcp_config,
+        "--disable-slash-commands",
+        "--tools",
+        "",
+    ]);
+    if mcp.is_some() {
+        // `--tools ""` removes built-in tools only; MCP tools need permission in
+        // print mode, granted here for Falcon's server alone.
+        command.args(["--allowedTools", "mcp__falcon"]);
+    }
     command
-        .args([
-            "-p",
-            "--model",
-            model,
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--safe-mode",
-            "--no-session-persistence",
-            "--system-prompt",
-            instructions,
-            "--strict-mcp-config",
-            "--mcp-config",
-            r#"{"mcpServers":{}}"#,
-            "--disable-slash-commands",
-            "--tools",
-            "",
-        ])
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("ANTHROPIC_BASE_URL")

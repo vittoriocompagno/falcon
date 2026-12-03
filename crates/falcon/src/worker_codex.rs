@@ -64,10 +64,25 @@ pub(crate) fn run(
     instructions: &str,
     prompt: &str,
     timeout: u64,
+    mcp: Option<&crate::core::McpServer>,
 ) -> Result<Response> {
     let mut spawn = crate::supervisor::command(command.unwrap_or(Path::new("codex")), timeout)?;
     spawn
         .args(["app-server", "-c", "model_provider=\"openai\""])
+        .args(mcp.into_iter().flat_map(|server| {
+            // Per-run overrides; Codex's own config.toml is never edited. TOML
+            // basic strings and JSON strings share the escapes used here.
+            let command = Value::from(server.command.to_string_lossy().into_owned());
+            [
+                "-c".to_owned(),
+                format!("mcp_servers.falcon.command={command}"),
+                "-c".to_owned(),
+                format!(
+                    "mcp_servers.falcon.args={}",
+                    Value::from(server.args.clone())
+                ),
+            ]
+        }))
         .current_dir(cwd)
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENAI_BASE_URL")

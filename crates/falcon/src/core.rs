@@ -15,6 +15,9 @@ struct Config {
     agents_dir: PathBuf,
     #[serde(default = "default_timeout")]
     worker_timeout_seconds: u64,
+    /// Starts Falcon's MCP server in every worker session (`mcp` feature).
+    #[serde(default)]
+    mcp: bool,
 }
 fn default_timeout() -> u64 {
     120
@@ -28,6 +31,32 @@ struct Agent {
     command: Option<PathBuf>,
     #[cfg(feature = "worker-agy")]
     binary: Option<PathBuf>,
+}
+
+/// How a worker CLI starts Falcon's MCP server: `falcon __mcp --root .. --agent ..`.
+pub(crate) struct McpServer {
+    pub command: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl McpServer {
+    /// The server for this agent's sessions, if `falcon.toml` enables it.
+    fn configured(config: &Config, root: &Path, agent_name: &str) -> Result<Option<Self>> {
+        if !config.mcp {
+            return Ok(None);
+        }
+        if !cfg!(feature = "mcp") {
+            return Err("mcp = true requires a Falcon built with the mcp feature".into());
+        }
+        let root = root.canonicalize()?;
+        let root = root.to_str().ok_or("Falcon root path is not UTF-8")?;
+        Ok(Some(Self {
+            command: std::env::current_exe()?,
+            args: ["__mcp", "--root", root, "--agent", agent_name]
+                .map(String::from)
+                .to_vec(),
+        }))
+    }
 }
 
 pub(crate) struct WorkerResult {
@@ -48,9 +77,10 @@ pub(crate) fn single_component(agent_name: &str) -> Result<()> {
 pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Result<WorkerResult> {
     single_component(agent_name)?;
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
-    let dir = root.join(config.agents_dir).join(agent_name);
+    let dir = root.join(&config.agents_dir).join(agent_name);
     let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
     let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
+    let mcp = McpServer::configured(&config, root, agent_name)?;
     let response = invoke(
         &agent,
         root,
@@ -58,6 +88,7 @@ pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Result<
         &instructions,
         prompt,
         config.worker_timeout_seconds,
+        mcp.as_ref(),
     )?;
     Ok(WorkerResult {
         worker: agent.worker,
@@ -187,9 +218,10 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
 pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String> {
     single_component(agent_name)?;
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
-    let agent_dir = root.join(config.agents_dir).join(agent_name);
+    let agent_dir = root.join(&config.agents_dir).join(agent_name);
     let instructions = fs::read_to_string(agent_dir.join("AGENTS.md"))?;
     let agent: Agent = toml::from_str(&fs::read_to_string(agent_dir.join("agent.toml"))?)?;
+    let mcp = McpServer::configured(&config, root, agent_name)?;
     let (mut db, _) = database(root)?;
     db.execute(
         "INSERT INTO tasks (agent, prompt, status) VALUES (?1, ?2, 'running')",
@@ -203,6 +235,7 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
         &instructions,
         prompt,
         config.worker_timeout_seconds,
+        mcp.as_ref(),
     ) {
         Ok(response) => WorkerResult {
             worker: agent.worker,
@@ -243,6 +276,7 @@ fn invoke(
     instructions: &str,
     prompt: &str,
     timeout: u64,
+    mcp: Option<&McpServer>,
 ) -> Result<Response> {
     if !(1..=86400).contains(&timeout) {
         return Err("worker_timeout_seconds must be between 1 and 86400".into());
@@ -267,7 +301,7 @@ fn invoke(
     }
     #[cfg(feature = "worker-claude")]
     if agent.worker == "claude" {
-        return crate::worker_claude::run(&agent.model, instructions, prompt, timeout);
+        return crate::worker_claude::run(&agent.model, instructions, prompt, timeout, mcp);
     }
     #[cfg(feature = "worker-codex")]
     if agent.worker == "codex" {
@@ -278,9 +312,11 @@ fn invoke(
             instructions,
             prompt,
             timeout,
+            mcp,
         );
     }
     let _ = (
+        mcp,
         root,
         dir,
         instructions,
