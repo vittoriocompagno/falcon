@@ -126,6 +126,7 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
         return Err("max_attempts must be at least 1".into());
     }
     let (mut db, path) = database(root)?;
+    crate::routines::start(root, &path)?;
     loop {
         let pending: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE status='queued' OR (status='running' AND lease_owner IS NOT NULL AND lease_until <= unixepoch()))", [], |r|r.get(0))?;
         if !pending {
