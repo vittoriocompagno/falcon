@@ -454,3 +454,18 @@ fn claude_overage_is_recorded_if_worker_ends_without_result() {
     let status = setup.falcon(&["status"]).output().unwrap();
     assert!(String::from_utf8_lossy(&status.stdout).contains("overage"));
 }
+
+#[test]
+fn claude_overage_survives_invalid_later_output() {
+    let setup = Setup::new("worker='claude'\nmodel='haiku'", &[]);
+    setup.script("claude", "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"isUsingOverage\":true}}' 'invalid-json'\nexit 1\n");
+    let out = setup.run();
+    assert!(!out.status.success());
+    let flag: i64 = setup
+        .db()
+        .query_row("SELECT overage FROM turns", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(flag, 1);
+    let status = setup.falcon(&["status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("overage"));
+}

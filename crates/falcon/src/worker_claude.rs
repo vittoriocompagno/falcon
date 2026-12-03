@@ -69,26 +69,33 @@ pub(crate) fn run(
     let mut result = None;
     let mut limit_reached = false;
     let mut overage = false;
-    while let Some(line) = worker.next_line()? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let event: serde_json::Value = serde_json::from_str(&line)?;
-        limit_reached |= is_limit_event(&event);
-        if !overage
-            && (event["rate_limit_info"]["isUsingOverage"] == true
-                || event["isUsingOverage"] == true)
-        {
-            overage = true;
-            eprintln!("falcon: warning: Claude reports paid overage usage");
-        }
-        if event.get("type").and_then(|v| v.as_str()) == Some("result") {
-            if result.is_some() {
-                return Err("Claude emitted multiple result events".into());
+    let read_result: Result<(), Box<dyn Error>> = (|| {
+        while let Some(line) = worker.next_line()? {
+            if line.trim().is_empty() {
+                continue;
             }
-            result = Some(serde_json::from_value::<ResultEvent>(event)?);
+            let event: serde_json::Value = serde_json::from_str(&line)?;
+            limit_reached |= is_limit_event(&event);
+            if !overage
+                && (event["rate_limit_info"]["isUsingOverage"] == true
+                    || event["isUsingOverage"] == true)
+            {
+                overage = true;
+                eprintln!("falcon: warning: Claude reports paid overage usage");
+            }
+            if event.get("type").and_then(|v| v.as_str()) == Some("result") {
+                if result.is_some() {
+                    return Err("Claude emitted multiple result events".into());
+                }
+                result = Some(serde_json::from_value::<ResultEvent>(event)?);
+            }
         }
-    }
+        Ok(())
+    })();
+    let read_result = match read_result {
+        Err(error) if !overage => return Err(error),
+        result => result,
+    };
     let output = worker.finish();
     let stderr = &output.stderr;
     if result.is_none() && (limit_reached || overage) {
@@ -97,8 +104,13 @@ pub(crate) fn run(
             model: None,
             usage: Vec::new(),
             error: Some(format!(
-                "Claude ended without result ({}){stderr}",
-                output.describe()
+                "Claude ended without result ({}){stderr}{}",
+                output.describe(),
+                read_result
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("; {error}"))
+                    .unwrap_or_default()
             )),
             quota_exhausted: limit_reached,
             overage,
@@ -110,7 +122,9 @@ pub(crate) fn run(
             output.describe()
         ))
     })?;
-    let error = if result.is_error || !output.success() {
+    let error = if let Err(error) = read_result {
+        Some(format!("Claude output failed: {error}"))
+    } else if result.is_error || !output.success() {
         Some(format!(
             "Claude returned an error result ({}){stderr}",
             output.describe()
