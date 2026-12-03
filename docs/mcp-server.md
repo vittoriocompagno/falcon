@@ -27,6 +27,29 @@ With `~/skills` (14 top-level groups at the time of writing) the `skill_load` de
 
 Skills are read in place from `skills_dir`; nothing is copied into the Falcon root, `.claude/` or `.codex/`. Names must be relative paths of plain components; after resolving symlinks the path must stay inside `skills_dir`, so `..`, absolute paths and links pointing outside are refused.
 
+## Web search tools
+
+With the `websearch` feature the server adds `web_search(query)`, always listed, and `web_open(url)`, hidden until `tools_open("web_open")`: a page is fetched only when the model asks for it.
+
+`web_search` returns at most 5 lines, one per result, `title | host | date | URL | snippet`, with the snippet cut at 300 characters; date and snippet stay empty when the provider has none. SearXNG is asked with `GET {searxng_url}/search?q=...&format=json`, Tavily with `POST` and `{"query": ..., "max_results": 5}`. When the primary provider fails (network, non-2xx status, invalid JSON or no results) the other one is tried; the fallback notice goes to stderr, never into the result.
+
+`web_open` accepts http and https URLs only, reads at most 2 MiB within 20 seconds, extracts the article locally with `readabilityrs` (or the visible page text when no article is found) and returns `Title:`, `URL:` and the text within 4,000 tokens (four bytes per token), cut at a line or word end and marked `[truncated]`. Errors never include credentials from the URL; non-text content types are refused.
+
+By default `web_open` refuses loopback, private, link-local, shared, multicast, documentation and reserved addresses, IPv4 and IPv6 alike, including other IPv4 spellings (`2130706433`, `0x7f.1`) and IPv4 inside IPv6 (`::ffff:127.0.0.1`, NAT64, 6to4). It checks the URL's host, every address a name resolves to (the connection uses only addresses that passed) and every redirect target, and bypasses proxies. `web_open_allow_private = true` turns the filter off. `web_search` is not filtered: it only talks to the configured providers, so a local SearXNG keeps working.
+
+Known limit: the Tavily key is injected into the worker's environment (`tavily_api_key_env`), so a worker can read it. Closing this needs the sandbox and broker of ticket 15.
+
+```toml
+[websearch]
+provider = "searxng"                         # or "tavily"; the other one is the fallback
+searxng_url = "http://127.0.0.1:8888"
+tavily_api_key_env = "FALCON_TAVILY_API_KEY" # variable injected by keytwig, never the key itself
+# tavily_url = "http://127.0.0.1:9000/search" # test override, loopback HTTP only
+web_open_allow_private = false               # true lets web_open read internal addresses
+```
+
+Every field is optional and unknown fields are refused. Without the key variable Tavily is unavailable and the tool says so.
+
 ## Long output
 
 Outputs above the configured cap are saved in `mcp-output/` inside the Falcon root, with an excerpt and path returned to the worker. Use `tools_open("output_read")`, pass the file name as `id` and `offset: 0`, and follow `next_offset` until `eof`. Each chunk contains at most 30,000 UTF-8 bytes and stays below the default 8,000-token estimate (four bytes per token). Offsets are byte offsets, and must lie on UTF-8 character boundaries. Only files within the output directory can be read.

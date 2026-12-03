@@ -18,6 +18,8 @@ mod telegram_progress;
 mod tokens;
 #[cfg(feature = "twig")]
 mod twig;
+#[cfg(feature = "websearch")]
+mod websearch;
 #[cfg(feature = "worker-agy")]
 mod worker_agy;
 #[cfg(feature = "worker-claude")]

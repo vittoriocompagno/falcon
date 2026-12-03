@@ -709,6 +709,8 @@ fn module_tools() -> impl Iterator<Item = &'static Tool> {
     let tools = std::iter::empty();
     #[cfg(feature = "plane")]
     let tools = tools.chain(crate::delegation::tools());
+    #[cfg(feature = "websearch")]
+    let tools = tools.chain(crate::websearch::tools());
     tools
 }
 
