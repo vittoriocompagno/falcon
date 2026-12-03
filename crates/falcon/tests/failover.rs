@@ -271,6 +271,10 @@ fn agy_resource_exhausted_moves_the_task_to_the_next_worker() {
         1,
     );
     fs::write(toml, text).unwrap();
+    // agy runs only unconfined (it signs in through the desktop keyring).
+    let config = setup.path().join("falcon.toml");
+    let base = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{base}[sandbox]\nmode='off'\n")).unwrap();
     let out = setup.run();
     assert!(
         out.status.success(),

@@ -39,5 +39,6 @@ readabilityrs = { version = "0.1.4", optional = true }
 scraper = { version = "0.25", optional = true }
 
 [dev-dependencies]
+libc = "0.2"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 tempfile = "3.27"

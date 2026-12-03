@@ -66,7 +66,11 @@ pub(crate) fn run(
     timeout: u64,
     mcp: Option<&crate::core::McpServer>,
 ) -> Result<Response> {
-    let mut spawn = crate::supervisor::command(command.unwrap_or(Path::new("codex")), timeout)?;
+    // `cwd` is the Falcon root: the sandbox confines the session to it.
+    let sandbox = crate::sandbox::Policy::for_worker(cwd, "codex")?;
+    let sandbox = sandbox.as_ref();
+    let mut spawn =
+        crate::supervisor::command(command.unwrap_or(Path::new("codex")), timeout, sandbox)?;
     spawn
         .args(["app-server", "-c", "model_provider=\"openai\""])
         .args(mcp.into_iter().flat_map(|server| {

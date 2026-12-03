@@ -613,11 +613,19 @@ fn invoke(
             instructions,
             prompt,
             timeout,
+            crate::sandbox::Policy::for_worker(root, "agy")?.as_ref(),
         );
     }
     #[cfg(feature = "worker-claude")]
     if agent.worker == "claude" {
-        return crate::worker_claude::run(&agent.model, instructions, prompt, timeout, mcp);
+        return crate::worker_claude::run(
+            &agent.model,
+            instructions,
+            prompt,
+            timeout,
+            mcp,
+            crate::sandbox::Policy::for_worker(root, "claude")?.as_ref(),
+        );
     }
     #[cfg(feature = "worker-codex")]
     if agent.worker == "codex" {

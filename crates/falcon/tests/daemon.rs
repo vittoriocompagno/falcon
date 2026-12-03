@@ -315,7 +315,7 @@ fn daemon_kill_stops_worker_process_tree() {
     let fake = root.path().join("claude");
     fs::write(
         &fake,
-        "#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > child.pid\nwait\n",
+        "#!/bin/sh\ncat >/dev/null\nsleep 30.4217 &\necho $! > child.pid\nwait\n",
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
@@ -348,26 +348,27 @@ fn daemon_kill_stops_worker_process_tree() {
     while !pidfile.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(25));
     }
-    let pid = fs::read_to_string(pidfile).unwrap();
+    assert!(pidfile.exists(), "the worker did not start");
     daemon.kill().unwrap();
     daemon.wait().unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut alive;
     loop {
-        alive = Command::new("ps")
-            .args(["-o", "stat=", "-p", pid.trim()])
+        // By command line: a sandboxed worker's pid belongs to its own namespace.
+        alive = Command::new("pgrep")
+            .args(["-f", "sleep 30.4217"])
             .output()
-            .map(|out| {
-                out.status.success()
-                    && !String::from_utf8_lossy(&out.stdout)
-                        .trim_start()
-                        .starts_with('Z')
-            })
+            .map(|out| out.status.success())
             .unwrap_or(false);
         if !alive || Instant::now() >= deadline {
             break;
         }
         thread::sleep(Duration::from_millis(50));
+    }
+    if alive {
+        let _ = Command::new("pkill")
+            .args(["-9", "-f", "sleep 30.4217"])
+            .status();
     }
     assert!(!alive, "worker descendant survived daemon SIGKILL");
 }

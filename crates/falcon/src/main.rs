@@ -8,6 +8,12 @@ mod mcp;
 mod queue;
 #[cfg(feature = "core")]
 mod routines;
+#[cfg(any(
+    feature = "worker-claude",
+    feature = "worker-codex",
+    feature = "worker-agy"
+))]
+mod sandbox;
 #[cfg(feature = "sites")]
 mod sites;
 #[cfg(feature = "core")]

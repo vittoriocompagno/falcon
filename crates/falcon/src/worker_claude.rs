@@ -31,6 +31,7 @@ pub(crate) fn run(
     prompt: &str,
     timeout: u64,
     mcp: Option<&crate::core::McpServer>,
+    sandbox: Option<&crate::sandbox::Policy>,
 ) -> Result<Response, Box<dyn Error>> {
     // Without Falcon's server, safe mode turns off every user customization. Safe
     // mode also drops `--mcp-config` servers, so with the server Falcon uses
@@ -44,7 +45,7 @@ pub(crate) fn run(
         ),
         None => ("--safe-mode", r#"{"mcpServers":{}}"#.to_owned()),
     };
-    let mut command = crate::supervisor::command(std::path::Path::new("claude"), timeout)?;
+    let mut command = crate::supervisor::command(std::path::Path::new("claude"), timeout, sandbox)?;
     command.args([
         "-p",
         "--model",
