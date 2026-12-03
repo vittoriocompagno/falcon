@@ -280,7 +280,10 @@ fn extra_tools_stay_hidden_until_opened_then_list_changed_is_sent() {
     assert_ne!(opened["result"]["isError"], true, "{opened}");
     let notification = server.receive();
     assert_eq!(notification["method"], "notifications/tools/list_changed");
-    assert_eq!(names(&server.tools()), ["skill_load", "skill_file"]);
+    assert_eq!(
+        names(&server.tools()),
+        ["skill_load", "tools_open", "skill_file"]
+    );
     let notes = text(&server.call("skill_file", json!({"skill":"alpha","file":"notes.md"})));
     assert_eq!(notes, "Alpha notes.");
     let escape = server.call("skill_file", json!({"skill":"alpha","file":"../../x"}));
@@ -357,4 +360,207 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
         }
     }
     found
+}
+
+#[test]
+fn saved_output_can_be_read_in_bounded_chunks_only_inside_output_dir() {
+    let (root, skills) = root_with_skills("");
+    let body = format!("{}THE_END", "abcdefgh".repeat(5000));
+    skill(skills.path(), "long", "Long.", &body);
+    let mut server = Server::start(root.path());
+    let output = text(&server.call("skill_load", json!({"name":"long"})));
+    let path = output
+        .split("Full output saved to: ")
+        .nth(1)
+        .unwrap()
+        .trim();
+    let id = Path::new(path).file_name().unwrap().to_str().unwrap();
+    assert!(
+        server
+            .call("output_read", json!({"id":id,"offset":0}))
+            .get("error")
+            .is_some()
+    );
+    let opened = server.call("tools_open", json!({"name":"output_read"}));
+    assert_ne!(opened["result"]["isError"], true);
+    server.receive();
+    let mut offset = 0;
+    let mut combined = String::new();
+    loop {
+        let reply = server.call("output_read", json!({"id":id,"offset":offset}));
+        let chunk: Value = serde_json::from_str(&text(&reply)).unwrap();
+        let content = chunk["content"].as_str().unwrap();
+        assert!(content.len() <= 30_000);
+        combined.push_str(content);
+        if chunk["eof"] == true {
+            break;
+        }
+        offset = chunk["next_offset"].as_u64().unwrap();
+    }
+    assert!(combined.ends_with(&body));
+    for id in ["../falcon.toml", "/etc/passwd", "../../etc/passwd"] {
+        assert_eq!(
+            server.call("output_read", json!({"id":id,"offset":0}))["result"]["isError"],
+            true
+        );
+    }
+}
+
+#[test]
+fn skill_load_rejects_skill_file_symlink_outside_skills_dir() {
+    let (root, skills) = root_with_skills("");
+    let outside = tempdir().unwrap();
+    fs::write(outside.path().join("secret"), "SECRET-OUTSIDE").unwrap();
+    fs::create_dir(skills.path().join("escape")).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret"),
+        skills.path().join("escape/SKILL.md"),
+    )
+    .unwrap();
+    let mut server = Server::start(root.path());
+    let result = server.call("skill_load", json!({"name":"escape"}));
+    assert_eq!(result["result"]["isError"], true);
+    assert!(!text(&result).contains("SECRET-OUTSIDE"));
+}
+
+#[test]
+fn saved_outputs_are_private_and_cleaned_up_at_session_end() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, skills) = root_with_skills("");
+    skill(skills.path(), "long", "Long.", &"x".repeat(40_000));
+    let mut server = Server::start(root.path());
+    let output = text(&server.call("skill_load", json!({"name":"long"})));
+    let path = Path::new(
+        output
+            .split("Full output saved to: ")
+            .nth(1)
+            .unwrap()
+            .trim(),
+    );
+    assert_eq!(
+        fs::metadata(root.path().join("mcp-output"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let mut other = Command::new(env!("CARGO_BIN_EXE_falcon"));
+    let mut child = other
+        .args(["__mcp", "--root"])
+        .arg(root.path())
+        .args(["--agent", "tester"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skill_load","arguments":{"name":"long"}}})).unwrap();
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = text(&response);
+    let saved = Path::new(text.split("Full output saved to: ").nth(1).unwrap().trim());
+    assert!(!saved.exists(), "session output not cleaned up");
+    assert!(path.exists(), "other session's output was removed");
+}
+
+#[test]
+fn oversized_and_invalid_utf8_input_returns_error_and_server_survives() {
+    let (root, _) = root_with_skills("");
+    let mut server = Server::start(root.path());
+    server
+        .stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"ping\",\"padding\":\"")
+        .unwrap();
+    server
+        .stdin
+        .write_all(&vec![b'a'; 4 * 1024 * 1024 + 1])
+        .unwrap();
+    server.stdin.write_all(b"\"}").unwrap();
+    server.stdin.write_all(b"\n").unwrap();
+    server.stdin.flush().unwrap();
+    assert_eq!(server.receive()["error"]["code"], -32700);
+    server.stdin.write_all(b"\xff\xfe\n").unwrap();
+    server.stdin.flush().unwrap();
+    assert_eq!(server.receive()["error"]["code"], -32700);
+    assert!(server.request("ping", json!({})).get("result").is_some());
+}
+
+#[test]
+fn index_excludes_skill_names_containing_control_characters() {
+    let (root, skills) = root_with_skills("");
+    skill(skills.path(), "good", "Good.", "safe");
+    skill(skills.path(), "bad\nFORGED", "Bad.", "body");
+    let mut server = Server::start(root.path());
+    let index = server.tools()[0]["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(index.contains("good:"));
+    assert!(!index.contains("FORGED"), "{index}");
+}
+
+#[test]
+fn old_saved_outputs_are_cleaned_when_a_new_session_starts() {
+    let (root, _) = root_with_skills("");
+    let dir = root.path().join("mcp-output");
+    fs::create_dir(&dir).unwrap();
+    let stale = dir.join("tester-skill_load-1-1-1.txt");
+    let fresh = dir.join("tester-skill_load-2-2-2.txt");
+    fs::write(&stale, "old").unwrap();
+    fs::write(&fresh, "fresh").unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&stale).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60),
+    ))
+    .unwrap();
+    let mut server = Server::start(root.path());
+    server.request("ping", json!({}));
+    assert!(!stale.exists());
+    assert!(fresh.exists());
+}
+
+#[test]
+fn output_read_cap_counts_json_escaping() {
+    let (root, skills) = root_with_skills("");
+    skill(skills.path(), "long", "Long.", &"\u{0001}".repeat(40_000));
+    let mut server = Server::start(root.path());
+    let output = text(&server.call("skill_load", json!({"name":"long"})));
+    let path = Path::new(
+        output
+            .split("Full output saved to: ")
+            .nth(1)
+            .unwrap()
+            .trim(),
+    );
+    let id = path.file_name().unwrap().to_str().unwrap();
+    server.call("tools_open", json!({"name":"output_read"}));
+    server.receive();
+    let reply = server.call("output_read", json!({"id":id,"offset":0}));
+    let chunk = text(&reply);
+    assert!(
+        chunk.len() <= 32_000,
+        "JSON chunk too large: {}",
+        chunk.len()
+    );
+}
+
+#[test]
+fn output_read_rejects_output_directory_symlink() {
+    let (root, _) = root_with_skills("");
+    let outside = tempdir().unwrap();
+    fs::write(outside.path().join("secret.txt"), "SECRET-OUTSIDE").unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.path().join("mcp-output")).unwrap();
+    let mut server = Server::start(root.path());
+    server.call("tools_open", json!({"name":"output_read"}));
+    server.receive();
+    let reply = server.call("output_read", json!({"id":"secret.txt","offset":0}));
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(!text(&reply).contains("SECRET-OUTSIDE"));
 }
