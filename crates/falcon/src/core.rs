@@ -19,15 +19,22 @@ struct Config {
 struct Agent {
     worker: String,
     model: String,
-    response_file: PathBuf,
+    response_file: Option<PathBuf>,
+    #[cfg(feature = "worker-agy")]
+    binary: Option<PathBuf>,
 }
 
 pub(crate) struct Response {
     pub text: String,
+    pub usage: Vec<Usage>,
+}
+
+pub(crate) struct Usage {
     pub input: i64,
     pub cache_read: i64,
     pub cache_write: i64,
     pub output: i64,
+    pub cache_write_reported: bool,
 }
 
 pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String> {
@@ -58,6 +65,20 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
            ts TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
          );"
     )?;
+    let has_known_flag = {
+        let mut stmt = db.prepare("PRAGMA table_info(ledger)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        names
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|name| name == "cache_write_reported")
+    };
+    if !has_known_flag {
+        db.execute(
+            "ALTER TABLE ledger ADD COLUMN cache_write_reported INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
     db.execute(
         "INSERT INTO tasks (agent, prompt, status) VALUES (?1, ?2, 'running')",
         params![agent_name, prompt],
@@ -80,7 +101,9 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
             params![task_id, prompt, response.text],
         )?;
         let turn_id = tx.last_insert_rowid();
-        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![task_id, turn_id, agent_name, agent.worker, agent.model, response.input, response.cache_read, response.cache_write, response.output])?;
+        for usage in &response.usage {
+            tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", params![task_id, turn_id, agent_name, agent.worker, agent.model, usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported])?;
+        }
         tx.execute(
             "UPDATE tasks SET status = 'completed' WHERE id = ?1",
             [task_id],
@@ -101,7 +124,15 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
 fn invoke(agent: &Agent, dir: &Path, instructions: &str, prompt: &str) -> Result<Response> {
     #[cfg(feature = "worker-fake")]
     if agent.worker == "fake" {
-        return crate::worker_fake::run(&dir.join(&agent.response_file), instructions, prompt);
+        let file = agent
+            .response_file
+            .as_ref()
+            .ok_or("fake worker requires response_file")?;
+        return crate::worker_fake::run(&dir.join(file), instructions, prompt);
+    }
+    #[cfg(feature = "worker-agy")]
+    if agent.worker == "agy" {
+        return crate::worker_agy::run(agent.binary.as_deref(), &agent.model, instructions, prompt);
     }
     #[cfg(not(feature = "worker-fake"))]
     let _ = (dir, instructions, prompt, &agent.response_file);
