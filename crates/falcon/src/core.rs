@@ -15,6 +15,9 @@ struct Config {
     agents_dir: PathBuf,
     #[serde(default = "default_timeout")]
     worker_timeout_seconds: u64,
+    /// Starts Falcon's MCP server in every worker session (`mcp` feature).
+    #[serde(default)]
+    mcp: bool,
 }
 fn default_timeout() -> u64 {
     120
@@ -25,6 +28,7 @@ fn default_timeout() -> u64 {
 struct WorkerSpec {
     worker: String,
     model: String,
+    mcp: Option<bool>,
     response_file: Option<PathBuf>,
     command: Option<PathBuf>,
     #[cfg(feature = "worker-agy")]
@@ -54,33 +58,98 @@ pub(crate) struct Chain {
     pub error: Option<Box<dyn Error>>,
 }
 
+/// How a worker CLI starts Falcon's MCP server: `falcon __mcp --root .. --agent ..`.
+#[cfg_attr(
+    not(any(feature = "worker-claude", feature = "worker-codex")),
+    allow(dead_code)
+)]
+pub(crate) struct McpServer {
+    pub command: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl McpServer {
+    /// The server for this agent's sessions, if `falcon.toml` enables it.
+    fn configured(config: &Config, root: &Path, agent_name: &str) -> Result<Option<Self>> {
+        if !config.mcp {
+            return Ok(None);
+        }
+        if !cfg!(feature = "mcp") {
+            return Err("mcp = true requires a Falcon built with the mcp feature".into());
+        }
+        let root = root.canonicalize()?;
+        let root = root.to_str().ok_or("Falcon root path is not UTF-8")?;
+        Ok(Some(Self {
+            command: std::env::current_exe()?,
+            args: ["__mcp", "--root", root, "--agent", agent_name]
+                .map(String::from)
+                .to_vec(),
+        }))
+    }
+}
+
 pub(crate) struct WorkerResult {
     pub worker: String,
     pub model: String,
+    pub mcp_enabled: bool,
     pub response: Response,
 }
 
+/// Rejects agent names that are not one plain path component.
+pub(crate) fn single_component(agent_name: &str) -> Result<()> {
+    let mut parts = Path::new(agent_name).components();
+    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+        return Err("agent name must be a single path component".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Chain {
-    let loaded: Result<(PathBuf, String, Agent, u64)> = (|| {
+    let loaded: Result<(PathBuf, String, Agent, u64, Option<McpServer>)> = (|| {
         let mut parts = Path::new(agent_name).components();
         if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
             return Err("agent name must be a single path component".into());
         }
         let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
-        let dir = root.join(config.agents_dir).join(agent_name);
+        let dir = root.join(&config.agents_dir).join(agent_name);
         let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
         let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
-        Ok((dir, instructions, agent, config.worker_timeout_seconds))
+        let mcp = McpServer::configured(&config, root, agent_name)?;
+        validate_mcp(&agent, mcp.is_some())?;
+        Ok((dir, instructions, agent, config.worker_timeout_seconds, mcp))
     })();
     match loaded {
-        Ok((dir, instructions, agent, timeout)) => {
-            run_chain(&agent, root, &dir, &instructions, prompt, timeout)
-        }
+        Ok((dir, instructions, agent, timeout, mcp)) => run_chain(
+            &agent,
+            root,
+            &dir,
+            &instructions,
+            prompt,
+            timeout,
+            mcp.as_ref(),
+        ),
         Err(error) => Chain {
             results: Vec::new(),
             error: Some(error),
         },
     }
+}
+
+fn validate_mcp(agent: &Agent, enabled: bool) -> Result<()> {
+    for spec in agent.chain() {
+        if enabled && spec.mcp != Some(false) && !matches!(spec.worker.as_str(), "claude" | "codex")
+        {
+            return Err(format!(
+                "worker {} does not support mcp; set mcp = false explicitly for that worker",
+                spec.worker
+            )
+            .into());
+        }
+        if !enabled && spec.mcp == Some(true) {
+            return Err("worker mcp = true requires mcp = true in falcon.toml".into());
+        }
+    }
+    Ok(())
 }
 
 /// Runs the agent's workers in order. A worker that reports an exhausted quota hands
@@ -92,6 +161,7 @@ fn run_chain(
     instructions: &str,
     prompt: &str,
     timeout: u64,
+    mcp: Option<&McpServer>,
 ) -> Chain {
     let mut results: Vec<WorkerResult> = Vec::new();
     let mut workers = agent.chain().peekable();
@@ -102,12 +172,14 @@ fn run_chain(
                 last.worker, last.model, spec.worker, spec.model
             );
         }
-        match invoke(spec, root, dir, instructions, prompt, timeout) {
+        let worker_mcp = if spec.mcp == Some(false) { None } else { mcp };
+        match invoke(spec, root, dir, instructions, prompt, timeout, worker_mcp) {
             Ok(response) => {
                 let quota = response.quota_exhausted;
                 results.push(WorkerResult {
                     worker: spec.worker.clone(),
                     model: spec.model.clone(),
+                    mcp_enabled: worker_mcp.is_some(),
                     response,
                 });
                 if !quota {
@@ -165,12 +237,12 @@ pub(crate) fn save_response(
 ) -> rusqlite::Result<()> {
     let response = &result.response;
     tx.execute(
-        "INSERT INTO turns (task_id, prompt, response, superseded, worker, model, quota_exhausted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![task_id, prompt, response.text, superseded, result.worker, response.model.as_deref().unwrap_or(&result.model), response.quota_exhausted],
+        "INSERT INTO turns (task_id, prompt, response, superseded, worker, model, quota_exhausted, mcp_enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![task_id, prompt, response.text, superseded, result.worker, response.model.as_deref().unwrap_or(&result.model), response.quota_exhausted, result.mcp_enabled],
     )?;
     let turn_id = tx.last_insert_rowid();
     for usage in &response.usage {
-        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported, input_interpreted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)", params![task_id, turn_id, agent_name, result.worker, response.model.as_deref().unwrap_or(&result.model), usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported, usage.input_interpreted])?;
+        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported, input_interpreted, mcp_enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)", params![task_id, turn_id, agent_name, result.worker, response.model.as_deref().unwrap_or(&result.model), usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported, usage.input_interpreted, result.mcp_enabled])?;
     }
     let status = if response.error.is_some() {
         "failed"
@@ -256,6 +328,7 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
         ("worker", "TEXT"),
         ("model", "TEXT"),
         ("quota_exhausted", "INTEGER NOT NULL DEFAULT 0"),
+        ("mcp_enabled", "INTEGER"),
     ] {
         let exists = {
             let mut stmt = tx.prepare("PRAGMA table_info(turns)")?;
@@ -269,19 +342,29 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
             tx.execute_batch(&format!("ALTER TABLE turns ADD COLUMN {name} {definition}"))?;
         }
     }
+    let has_mcp = {
+        let mut stmt = tx.prepare("PRAGMA table_info(ledger)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        names
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|name| name == "mcp_enabled")
+    };
+    if !has_mcp {
+        tx.execute("ALTER TABLE ledger ADD COLUMN mcp_enabled INTEGER", [])?;
+    }
     tx.commit()?;
     Ok((db, path))
 }
 
 pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String> {
-    let mut parts = Path::new(agent_name).components();
-    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
-        return Err("agent name must be a single path component".into());
-    }
+    single_component(agent_name)?;
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
-    let agent_dir = root.join(config.agents_dir).join(agent_name);
+    let agent_dir = root.join(&config.agents_dir).join(agent_name);
     let instructions = fs::read_to_string(agent_dir.join("AGENTS.md"))?;
     let agent: Agent = toml::from_str(&fs::read_to_string(agent_dir.join("agent.toml"))?)?;
+    let mcp = McpServer::configured(&config, root, agent_name)?;
+    validate_mcp(&agent, mcp.is_some())?;
     let (mut db, _) = database(root)?;
     db.execute(
         "INSERT INTO tasks (agent, prompt, status) VALUES (?1, ?2, 'running')",
@@ -295,6 +378,7 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
         &instructions,
         prompt,
         config.worker_timeout_seconds,
+        mcp.as_ref(),
     );
     let saved: Result<()> = (|| {
         let tx = db.transaction()?;
@@ -336,6 +420,7 @@ fn invoke(
     instructions: &str,
     prompt: &str,
     timeout: u64,
+    mcp: Option<&McpServer>,
 ) -> Result<Response> {
     if !(1..=86400).contains(&timeout) {
         return Err("worker_timeout_seconds must be between 1 and 86400".into());
@@ -360,7 +445,7 @@ fn invoke(
     }
     #[cfg(feature = "worker-claude")]
     if agent.worker == "claude" {
-        return crate::worker_claude::run(&agent.model, instructions, prompt, timeout);
+        return crate::worker_claude::run(&agent.model, instructions, prompt, timeout, mcp);
     }
     #[cfg(feature = "worker-codex")]
     if agent.worker == "codex" {
@@ -371,9 +456,11 @@ fn invoke(
             instructions,
             prompt,
             timeout,
+            mcp,
         );
     }
     let _ = (
+        mcp,
         root,
         dir,
         instructions,

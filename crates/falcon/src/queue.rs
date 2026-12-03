@@ -12,6 +12,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Deserialize)]
 struct QueueConfig {
+    #[serde(default)]
+    mcp: bool,
     #[serde(default = "default_lease")]
     lease_seconds: u64,
     #[serde(default = "default_attempts")]
@@ -67,9 +69,10 @@ pub(crate) fn enqueue(root: &Path, agent: &str, prompt: &str) -> Result<i64> {
 /// their quota was exhausted.
 pub(crate) fn status(root: &Path) -> Result<String> {
     let (db, _) = database(root)?;
+    let config: QueueConfig = toml::from_str(&std::fs::read_to_string(root.join("falcon.toml"))?)?;
     let mut q = db.prepare(
         "SELECT t.id, t.agent, t.status, t.attempts,
-           (SELECT worker || '/' || model FROM turns
+           (SELECT worker || '/' || model || CASE WHEN ?1 = 1 THEN CASE mcp_enabled WHEN 0 THEN ' mcp off' WHEN 1 THEN ' mcp on' ELSE '' END ELSE '' END FROM turns
               WHERE task_id = t.id AND superseded = 0 AND worker IS NOT NULL
               ORDER BY id DESC LIMIT 1),
            (SELECT group_concat(worker || '/' || model || ' quota', ', ') FROM
@@ -78,7 +81,7 @@ pub(crate) fn status(root: &Path) -> Result<String> {
                  ORDER BY id))
          FROM tasks t ORDER BY t.id",
     )?;
-    let rows = q.query_map([], |r| {
+    let rows = q.query_map([config.mcp], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
