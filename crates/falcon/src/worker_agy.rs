@@ -1,9 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    error::Error,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{collections::BTreeMap, error::Error, path::Path, process::Stdio};
 
 use serde_json::Value;
 
@@ -15,12 +10,31 @@ pub(crate) fn run(
     model: &str,
     instructions: &str,
     prompt: &str,
+    timeout: u64,
 ) -> Result<Response, Box<dyn Error>> {
     let task = format!("Agent instructions:\n{instructions}\n\nUser request:\n{prompt}");
-    let mut command = Command::new(binary.unwrap_or_else(|| Path::new("agy")));
+    let mut command =
+        crate::supervisor::command(binary.unwrap_or_else(|| Path::new("agy")), timeout)?;
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.ends_with("_API_KEY")
+            || upper.ends_with("_AUTH_TOKEN")
+            || upper.ends_with("_ACCESS_TOKEN")
+            || upper.ends_with("_BASE_URL")
+            || matches!(
+                upper.as_str(),
+                "GOOGLE_APPLICATION_CREDENTIALS"
+                    | "GOOGLE_CLOUD_PROJECT"
+                    | "GOOGLE_CLOUD_LOCATION"
+                    | "GOOGLE_GENAI_USE_VERTEXAI"
+            )
+        {
+            command.env_remove(name);
+        }
+    }
     command.args(["-p", &task, "--output-format", "stream-json"]);
     command
-        .args(["--print-timeout", "120s"])
+        .args(["--print-timeout", &format!("{timeout}s")])
         .stdin(Stdio::null());
     if model != "default" {
         command.args(["--model", model]);

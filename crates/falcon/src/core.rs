@@ -13,6 +13,11 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 struct Config {
     database: PathBuf,
     agents_dir: PathBuf,
+    #[serde(default = "default_timeout")]
+    worker_timeout_seconds: u64,
+}
+fn default_timeout() -> u64 {
+    120
 }
 
 #[derive(Deserialize)]
@@ -40,7 +45,14 @@ pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Result<
     let dir = root.join(config.agents_dir).join(agent_name);
     let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
     let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
-    let response = invoke(&agent, root, &dir, &instructions, prompt)?;
+    let response = invoke(
+        &agent,
+        root,
+        &dir,
+        &instructions,
+        prompt,
+        config.worker_timeout_seconds,
+    )?;
     Ok(WorkerResult {
         worker: agent.worker,
         model: agent.model,
@@ -69,11 +81,12 @@ pub(crate) fn save_response(
     prompt: &str,
     agent_name: &str,
     result: &WorkerResult,
+    superseded: bool,
 ) -> rusqlite::Result<()> {
     let response = &result.response;
     tx.execute(
-        "INSERT INTO turns (task_id, prompt, response) VALUES (?1, ?2, ?3)",
-        params![task_id, prompt, response.text],
+        "INSERT INTO turns (task_id, prompt, response, superseded) VALUES (?1, ?2, ?3, ?4)",
+        params![task_id, prompt, response.text, superseded],
     )?;
     let turn_id = tx.last_insert_rowid();
     for usage in &response.usage {
@@ -84,10 +97,12 @@ pub(crate) fn save_response(
     } else {
         "completed"
     };
-    tx.execute(
-        "UPDATE tasks SET status = ?1 WHERE id = ?2",
-        params![status, task_id],
-    )?;
+    if !superseded {
+        tx.execute(
+            "UPDATE tasks SET status = ?1 WHERE id = ?2",
+            params![status, task_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -129,6 +144,20 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
             [],
         )?;
     }
+    let has_superseded = {
+        let mut stmt = tx.prepare("PRAGMA table_info(turns)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        names
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|name| name == "superseded")
+    };
+    if !has_superseded {
+        tx.execute(
+            "ALTER TABLE turns ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     tx.commit()?;
     Ok((db, path))
 }
@@ -148,7 +177,14 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
         params![agent_name, prompt],
     )?;
     let task_id = db.last_insert_rowid();
-    let result = match invoke(&agent, root, &agent_dir, &instructions, prompt) {
+    let result = match invoke(
+        &agent,
+        root,
+        &agent_dir,
+        &instructions,
+        prompt,
+        config.worker_timeout_seconds,
+    ) {
         Ok(response) => WorkerResult {
             worker: agent.worker,
             model: agent.model,
@@ -164,7 +200,7 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
     };
     let saved: Result<()> = (|| {
         let tx = db.transaction()?;
-        save_response(&tx, task_id, prompt, agent_name, &result)?;
+        save_response(&tx, task_id, prompt, agent_name, &result, false)?;
         tx.commit()?;
         Ok(())
     })();
@@ -187,7 +223,11 @@ fn invoke(
     dir: &Path,
     instructions: &str,
     prompt: &str,
+    timeout: u64,
 ) -> Result<Response> {
+    if !(1..=86400).contains(&timeout) {
+        return Err("worker_timeout_seconds must be between 1 and 86400".into());
+    }
     #[cfg(feature = "worker-fake")]
     if agent.worker == "fake" {
         let file = agent
@@ -198,11 +238,17 @@ fn invoke(
     }
     #[cfg(feature = "worker-agy")]
     if agent.worker == "agy" {
-        return crate::worker_agy::run(agent.binary.as_deref(), &agent.model, instructions, prompt);
+        return crate::worker_agy::run(
+            agent.binary.as_deref(),
+            &agent.model,
+            instructions,
+            prompt,
+            timeout,
+        );
     }
     #[cfg(feature = "worker-claude")]
     if agent.worker == "claude" {
-        return crate::worker_claude::run(&agent.model, instructions, prompt);
+        return crate::worker_claude::run(&agent.model, instructions, prompt, timeout);
     }
     #[cfg(feature = "worker-codex")]
     if agent.worker == "codex" {
@@ -212,6 +258,7 @@ fn invoke(
             &agent.model,
             instructions,
             prompt,
+            timeout,
         );
     }
     let _ = (
@@ -221,6 +268,7 @@ fn invoke(
         prompt,
         &agent.response_file,
         &agent.command,
+        timeout,
     );
     Err(format!("worker unavailable: {}", agent.worker).into())
 }

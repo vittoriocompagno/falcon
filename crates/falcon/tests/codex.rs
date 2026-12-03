@@ -122,3 +122,46 @@ send({'method':'turn/completed','params':{'threadId':'t','turn':{'id':'u','statu
         .unwrap();
     assert_eq!((status, count), ("failed".into(), 0));
 }
+
+#[test]
+fn codex_failed_turn_keeps_usage_with_unknown_cache_write() {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    let server = root.path().join("server");
+    fs::write(&server,r##"#!/usr/bin/env python3
+import json,sys
+def read(): return json.loads(sys.stdin.readline())
+def send(x): print(json.dumps(x),flush=True)
+msg=read(); send({'id':msg['id'],'result':{}})
+read()
+msg=read(); send({'id':msg['id'],'result':{'thread':{'id':'t'},'model':'fixture'}})
+msg=read(); send({'id':msg['id'],'result':{'turn':{'id':'u'}}})
+send({'method':'thread/tokenUsage/updated','params':{'threadId':'t','tokenUsage':{'total':{'inputTokens':5000,'cachedInputTokens':200,'outputTokens':900}}}})
+send({'method':'turn/completed','params':{'threadId':'t','turn':{'id':'u','status':'failed','error':'fixture error'}}})
+"##).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        format!(
+            "worker='codex'\nmodel='fixture'\ncommand='{}'\n",
+            server.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let db = Connection::open(root.path().join("falcon.db")).unwrap();
+    let row:(String,i64,i64,i64)=db.query_row("SELECT tasks.status,ledger.input,ledger.output,ledger.cache_write_reported FROM tasks JOIN ledger ON ledger.task_id=tasks.id",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+    assert_eq!(row, ("failed".into(), 5000, 900, 0));
+}

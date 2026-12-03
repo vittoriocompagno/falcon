@@ -6,7 +6,7 @@ license = "Apache-2.0"
 
 [features]
 default = ["core", "worker-fake"]
-core = ["dep:rusqlite", "dep:serde", "dep:toml"]
+core = ["dep:rusqlite", "dep:serde", "dep:toml", "dep:libc"]
 worker-fake = ["core"]
 context = []
 plane = []
@@ -26,6 +26,7 @@ rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 toml = { version = "1.1", optional = true }
 serde_json = { version = "1", optional = true }
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 rusqlite = { version = "0.40.2", features = ["bundled"] }

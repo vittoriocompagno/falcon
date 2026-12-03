@@ -1,7 +1,7 @@
 use std::{
     error::Error,
-    io,
-    process::{Command, Stdio},
+    io::{self, Write},
+    process::Stdio,
 };
 
 use serde::Deserialize;
@@ -27,11 +27,11 @@ pub(crate) fn run(
     model: &str,
     instructions: &str,
     prompt: &str,
+    timeout: u64,
 ) -> Result<Response, Box<dyn Error>> {
-    let output = Command::new("claude")
+    let mut child = crate::supervisor::command(std::path::Path::new("claude"), timeout)?
         .args([
             "-p",
-            prompt,
             "--model",
             model,
             "--output-format",
@@ -53,14 +53,23 @@ pub(crate) fn run(
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        .stdin(Stdio::null())
-        .output()?;
-    if !output.status.success() {
-        return Err(format!("Claude CLI failed ({})", output.status).into());
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let write = child
+        .stdin
+        .take()
+        .ok_or("Claude stdin unavailable")?
+        .write_all(prompt.as_bytes());
+    if let Err(error) = write {
+        crate::supervisor::kill_group(&mut child);
+        return Err(error.into());
     }
+    let output = child.wait_with_output()?;
     let text = std::str::from_utf8(&output.stdout)?;
     let mut result = None;
-    for line in text.lines() {
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let event: serde_json::Value = serde_json::from_str(line)?;
         if event.get("type").and_then(|v| v.as_str()) == Some("result") {
             if result.is_some() {
@@ -69,10 +78,21 @@ pub(crate) fn run(
             result = Some(serde_json::from_value::<ResultEvent>(event)?);
         }
     }
-    let result = result.ok_or_else(|| io::Error::other("Claude result event missing"))?;
-    if result.is_error {
-        return Err("Claude returned an error result".into());
-    }
+    let stderr = stderr_tail(&output.stderr);
+    let result = result.ok_or_else(|| {
+        io::Error::other(format!(
+            "Claude result event missing ({}){stderr}",
+            output.status
+        ))
+    })?;
+    let error = if result.is_error || !output.status.success() {
+        Some(format!(
+            "Claude returned an error result ({}){stderr}",
+            output.status
+        ))
+    } else {
+        None
+    };
     let usage = result.usage;
     if [
         usage.input_tokens,
@@ -93,7 +113,7 @@ pub(crate) fn run(
     Ok(Response {
         text: result.result,
         model: None,
-        error: None,
+        error,
         usage: vec![LedgerUsage {
             input,
             cache_read: usage.cache_read_input_tokens,
@@ -102,4 +122,20 @@ pub(crate) fn run(
             cache_write_reported: true,
         }],
     })
+}
+
+const STDERR_TAIL_BYTES: usize = 2048;
+
+/// Last part of the CLI stderr, bounded so a noisy worker cannot flood the error.
+fn stderr_tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut start = text.len().saturating_sub(STDERR_TAIL_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!(": {}", &text[start..])
 }

@@ -15,7 +15,7 @@ fn daemon_recovers_task_after_kill() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.path().join("falcon.toml"),
-        "database='falcon.db'\nagents_dir='agents'\n",
+        "database='falcon.db'\nagents_dir='agents'\nlease_seconds=3\n",
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Be helpful").unwrap();
@@ -106,7 +106,7 @@ fn active_lease_is_renewed_while_worker_runs() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.path().join("falcon.toml"),
-        "database='falcon.db'\nagents_dir='agents'\n",
+        "database='falcon.db'\nagents_dir='agents'\nlease_seconds=2\n",
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Be helpful").unwrap();
@@ -167,4 +167,231 @@ fn active_lease_is_renewed_while_worker_runs() {
         )
         .unwrap();
     assert_eq!((attempts, count), (1, 1));
+}
+
+#[test]
+fn expired_lease_does_not_discard_finished_attempt_usage() {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\nlease_seconds=1\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        "worker='fake'\nmodel='fake'\nresponse_file='response.toml'\n",
+    )
+    .unwrap();
+    fs::write(
+        agent.join("response.toml"),
+        "response='ready'\ninput=100\ncache_read=50\ncache_write=10\noutput=5\ndelay_ms=2000\n",
+    )
+    .unwrap();
+    let exe = env!("CARGO_BIN_EXE_falcon");
+    assert!(
+        Command::new(exe)
+            .current_dir(root.path())
+            .args(["enqueue", "--agent", "tester", "hello"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut daemon = Command::new(exe)
+        .current_dir(root.path())
+        .arg("daemon")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let db = Connection::open(root.path().join("falcon.db")).unwrap();
+    let start = Instant::now();
+    loop {
+        let state: String = db
+            .query_row("SELECT status FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        if state == "running" {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        Command::new("kill")
+            .args(["-STOP", &daemon.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    thread::sleep(Duration::from_secs(4));
+    assert!(
+        Command::new("kill")
+            .args(["-CONT", &daemon.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut count;
+    loop {
+        count = db
+            .query_row("SELECT count(*) FROM ledger", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        if count >= 1 || Instant::now() > deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    assert!(count >= 1, "finished attempt usage lost");
+    let superseded: i64 = db
+        .query_row(
+            "SELECT superseded FROM turns ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(superseded, 1);
+}
+
+#[cfg(all(target_os = "linux", feature = "worker-claude"))]
+#[test]
+fn daemon_kill_stops_worker_process_tree() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\nworker_timeout_seconds=30\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        "worker='claude'\nmodel='fixture'\n",
+    )
+    .unwrap();
+    let fake = root.path().join("claude");
+    fs::write(
+        &fake,
+        "#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > child.pid\nwait\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = env!("CARGO_BIN_EXE_falcon");
+    assert!(
+        Command::new(exe)
+            .current_dir(root.path())
+            .args(["enqueue", "--agent", "tester", "hello"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut daemon = Command::new(exe)
+        .current_dir(root.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .arg("daemon")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pidfile = root.path().join("child.pid");
+    while !pidfile.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let pid = fs::read_to_string(pidfile).unwrap();
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut alive;
+    loop {
+        let path = format!("/proc/{}/stat", pid.trim());
+        alive = fs::read_to_string(path)
+            .map(|s| {
+                !s.split_whitespace()
+                    .nth(2)
+                    .is_some_and(|state| state == "Z")
+            })
+            .unwrap_or(false);
+        if !alive || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive, "worker descendant survived daemon SIGKILL");
+}
+
+#[test]
+fn expired_task_stops_at_configured_attempt_limit() {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\nmax_attempts=2\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        "worker='fake'\nmodel='fake'\nresponse_file='response.toml'\n",
+    )
+    .unwrap();
+    fs::write(
+        agent.join("response.toml"),
+        "response='ready'\ninput=10\ncache_read=0\ncache_write=0\noutput=1\n",
+    )
+    .unwrap();
+    let exe = env!("CARGO_BIN_EXE_falcon");
+    assert!(
+        Command::new(exe)
+            .current_dir(root.path())
+            .args(["enqueue", "--agent", "tester", "hello"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let db = Connection::open(root.path().join("falcon.db")).unwrap();
+    db.execute(
+        "UPDATE tasks SET status='running',attempts=2,lease_owner='old',lease_until=0",
+        [],
+    )
+    .unwrap();
+    let mut daemon = Command::new(exe)
+        .current_dir(root.path())
+        .arg("daemon")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut state;
+    loop {
+        state = db
+            .query_row("SELECT status FROM tasks", [], |r| r.get::<_, String>(0))
+            .unwrap();
+        if state == "failed" || state == "completed" || Instant::now() > deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    assert_eq!(state, "failed");
+    let attempts: i64 = db
+        .query_row("SELECT attempts FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(attempts, 2);
 }

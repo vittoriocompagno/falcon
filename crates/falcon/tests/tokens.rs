@@ -76,3 +76,24 @@ fn unknown_cache_write_is_not_reported_as_zero() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("turn\t1\t150\t100\tunknown\t15"), "{text}");
 }
+
+#[test]
+fn tokens_without_database_returns_empty_report_without_creating_database() {
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("falcon.toml"), "database='new.db'\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(tmp.path())
+        .arg("tokens")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "group\tkey\tinput\tcache_read\tcache_write\toutput\n"
+    );
+    assert!(!tmp.path().join("new.db").exists());
+}

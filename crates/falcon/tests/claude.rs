@@ -23,6 +23,7 @@ fn claude_worker_passes_instructions_and_records_full_input() {
     let fake = root.path().join("claude");
     fs::write(&fake, r##"#!/bin/sh
 printf '%s\n' "$@" > arguments.txt
+cat > prompt.txt
 printf '%s\n' '{"type":"assistant","message":{"id":"a","usage":{"input_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":4},"content":[{"type":"text","text":"zebra"}]}}'
 printf '%s\n' '{"type":"result","is_error":false,"result":"zebra","usage":{"input_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":4,"output_tokens":5}}'
 "##).unwrap();
@@ -37,7 +38,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"zebra","usage":{"inpu
                 std::env::var("PATH").unwrap_or_default()
             ),
         )
-        .args(["run", "--agent", "tester", "hello"])
+        .args(["run", "--agent", "tester", "--dangerously-skip-permissions"])
         .output()
         .unwrap();
     assert!(
@@ -51,6 +52,15 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"zebra","usage":{"inpu
     assert!(args.contains("--system-prompt\n"));
     assert!(args.contains("--strict-mcp-config\n"));
     assert!(!args.lines().any(|arg| arg == "--bare"));
+    assert!(
+        !args
+            .lines()
+            .any(|arg| arg == "--dangerously-skip-permissions")
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("prompt.txt")).unwrap(),
+        "--dangerously-skip-permissions"
+    );
     let db = Connection::open(root.path().join("falcon.db")).unwrap();
     let row: (i64, i64, i64, i64, String, String) = db
         .query_row(
@@ -113,4 +123,137 @@ fn missing_usage_fails_the_task_instead_of_fabricating_counts() {
         .unwrap();
     assert_eq!(status, "failed");
     assert_eq!(ledger, 0);
+}
+
+#[test]
+fn failed_claude_turn_preserves_reported_usage() {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        "worker='claude'\nmodel='fixture'\n",
+    )
+    .unwrap();
+    let fake = root.path().join("claude");
+    fs::write(&fake,"#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"result\":\"failed\",\"usage\":{\"input_tokens\":5000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":900}}'\nexit 1\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let db = Connection::open(root.path().join("falcon.db")).unwrap();
+    let row:(String,i64,i64)=db.query_row("SELECT tasks.status,ledger.input,ledger.output FROM tasks JOIN ledger ON ledger.task_id=tasks.id",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(row, ("failed".into(), 5000, 900));
+}
+
+#[test]
+fn worker_timeout_stops_a_hanging_process() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\nworker_timeout_seconds=1\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        "worker='claude'\nmodel='fixture'\n",
+    )
+    .unwrap();
+    let fake = root.path().join("claude");
+    fs::write(&fake, "#!/bin/sh\ncat >/dev/null\nsleep 4\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args(["run", "--agent", "tester", "hello"])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut status;
+    loop {
+        status = child.try_wait().unwrap();
+        if status.is_some() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if status.is_none() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert!(status.is_some(), "worker did not time out");
+    assert!(!status.unwrap().success());
+}
+
+#[test]
+fn claude_failure_keeps_bounded_stderr_in_error() {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "x").unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        "worker = 'claude'\nmodel = 'fixture-model'\n",
+    )
+    .unwrap();
+    let fake = root.path().join("claude");
+    fs::write(
+        &fake,
+        "#!/bin/sh\ncat >/dev/null\nhead -c 10000 /dev/zero | tr '\\0' 'a' >&2\necho 'quota exhausted' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("quota exhausted"), "{stderr}");
+    assert!(stderr.len() < 4096, "stderr not bounded: {}", stderr.len());
 }

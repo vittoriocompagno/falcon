@@ -241,3 +241,85 @@ exit 3
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("turn\t1\t260\t60\tunknown\t14"));
 }
+
+#[test]
+fn agy_does_not_inherit_paid_provider_credentials() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let agent = root.join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    let fake = root.join("fake-agy");
+    fs::write(&fake,r##"#!/bin/sh
+test -z "$GEMINI_API_KEY$GOOGLE_API_KEY$GOOGLE_APPLICATION_CREDENTIALS$OPENAI_API_KEY$ANTHROPIC_API_KEY" || exit 9
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","usage":{"input_tokens":10,"output_tokens":2,"cache_read_tokens":0}}}' '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}'
+"##).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        format!(
+            "worker='agy'\nmodel='fixture'\nbinary='{}'\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root)
+        .env("GEMINI_API_KEY", "example")
+        .env("GOOGLE_API_KEY", "example")
+        .env("GOOGLE_APPLICATION_CREDENTIALS", "example")
+        .env("OPENAI_API_KEY", "example")
+        .env("ANTHROPIC_API_KEY", "example")
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn agy_flags_inconsistent_cache_counts_without_inventing_full_input() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let agent = root.join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    let fake = root.join("fake-agy");
+    fs::write(&fake,r##"#!/bin/sh
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","usage":{"input_tokens":1453,"output_tokens":4,"cache_read_tokens":22847}}}' '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}'
+"##).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        format!(
+            "worker='agy'\nmodel='fixture'\nbinary='{}'\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root)
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cache read exceeds input"));
+    let db = Connection::open(root.join("falcon.db")).unwrap();
+    let n: i64 = db
+        .query_row("SELECT count(*) FROM ledger", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+}

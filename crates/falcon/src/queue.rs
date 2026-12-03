@@ -1,16 +1,28 @@
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
 use std::{
     error::Error,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::mpsc,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Deserialize)]
+struct QueueConfig {
+    #[serde(default = "default_lease")]
+    lease_seconds: u64,
+    #[serde(default = "default_attempts")]
+    max_attempts: u32,
+}
+fn default_lease() -> u64 {
+    45
+}
+fn default_attempts() -> u32 {
+    3
+}
 fn database(root: &Path) -> Result<(Connection, PathBuf)> {
     let (mut db, path) = crate::core::database(root)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -72,9 +84,23 @@ pub(crate) fn status(root: &Path) -> Result<String> {
 }
 
 pub(crate) fn daemon(root: &Path) -> Result<()> {
+    let config: QueueConfig = toml::from_str(&std::fs::read_to_string(root.join("falcon.toml"))?)?;
+    let lease = config.lease_seconds;
+    if !(1..=3600).contains(&lease) {
+        return Err("lease_seconds must be between 1 and 3600".into());
+    }
+    if config.max_attempts == 0 {
+        return Err("max_attempts must be at least 1".into());
+    }
     let (mut db, path) = database(root)?;
     loop {
+        let pending: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE status='queued' OR (status='running' AND lease_owner IS NOT NULL AND lease_until <= unixepoch()))", [], |r|r.get(0))?;
+        if !pending {
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE tasks SET status='failed',lease_owner=NULL,lease_until=NULL WHERE attempts >= ?1 AND (status='queued' OR (status='running' AND lease_owner IS NOT NULL AND lease_until <= unixepoch()))",[config.max_attempts])?;
         let task:Option<(i64,String,String)>=tx.query_row("SELECT id,agent,prompt FROM tasks WHERE status='queued' OR (status='running' AND lease_owner IS NOT NULL AND lease_until <= unixepoch()) ORDER BY id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         if let Some((id, agent, prompt)) = task {
             let owner = format!(
@@ -82,39 +108,41 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
                 std::process::id(),
                 SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
             );
-            tx.execute("UPDATE tasks SET status='running', attempts=attempts+1, lease_owner=?1, lease_until=unixepoch()+3 WHERE id=?2",params![owner,id])?;
+            tx.execute("UPDATE tasks SET status='running', attempts=attempts+1, lease_owner=?1, lease_until=unixepoch()+?3 WHERE id=?2",params![owner,id,lease as i64])?;
             tx.commit()?;
-            let stop = Arc::new(AtomicBool::new(false));
-            let heartbeat_stop = Arc::clone(&stop);
+            let (stop, heartbeat_stop) = mpsc::channel::<()>();
             let heartbeat_path = path.clone();
             let heartbeat_owner = owner.clone();
             let heartbeat = thread::spawn(move || {
-                while !heartbeat_stop.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(500));
-                    if heartbeat_stop.load(Ordering::Acquire) {
-                        break;
-                    }
+                while heartbeat_stop
+                    .recv_timeout(Duration::from_millis((lease * 1000 / 3).clamp(200, 5000)))
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
                     if let Ok(conn) = Connection::open(&heartbeat_path) {
-                        let _=conn.execute("UPDATE tasks SET lease_until=unixepoch()+3 WHERE id=?1 AND lease_owner=?2 AND status='running' AND lease_until>unixepoch()",params![id,heartbeat_owner]);
+                        let _=conn.execute("UPDATE tasks SET lease_until=unixepoch()+?3 WHERE id=?1 AND lease_owner=?2 AND status='running' AND lease_until>unixepoch()",params![id,heartbeat_owner,lease as i64]);
                     }
                 }
             });
             let result = crate::core::run_worker(root, &agent, &prompt);
-            stop.store(true, Ordering::Release);
+            let _ = stop.send(());
             let _ = heartbeat.join();
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let owned:i64=tx.query_row("SELECT count(*) FROM tasks WHERE id=?1 AND lease_owner=?2 AND status='running' AND lease_until>unixepoch()",params![id,owner],|r|r.get(0))?;
-            if owned == 1 {
-                match result {
-                    Ok(result) => {
-                        crate::core::save_response(&tx, id, &prompt, &agent, &result)?;
+            match result {
+                Ok(result) => {
+                    crate::core::save_response(&tx, id, &prompt, &agent, &result, owned != 1)?;
+                    if owned == 1 {
                         tx.execute(
                             "UPDATE tasks SET lease_owner=NULL,lease_until=NULL WHERE id=?1",
                             [id],
                         )?;
+                    } else {
+                        eprintln!("task {id}: completed attempt lost its lease; usage saved");
                     }
-                    Err(error) => {
-                        eprintln!("task {id}: {error}");
+                }
+                Err(error) => {
+                    eprintln!("task {id}: {error}");
+                    if owned == 1 {
                         tx.execute("UPDATE tasks SET status='failed',lease_owner=NULL,lease_until=NULL WHERE id=?1",[id])?;
                     }
                 }

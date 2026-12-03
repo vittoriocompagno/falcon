@@ -3,6 +3,8 @@ mod core;
 #[cfg(feature = "core")]
 mod queue;
 #[cfg(feature = "core")]
+mod supervisor;
+#[cfg(feature = "core")]
 mod tokens;
 #[cfg(feature = "worker-agy")]
 mod worker_agy;
@@ -23,6 +25,8 @@ fn main() {
 fn execute() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        #[cfg(feature = "core")]
+        [cmd, rest @ ..] if cmd == "__supervise" => supervisor::run(rest),
         [arg] if arg == "--version" || arg == "-V" => {
             println!("falcon {}", env!("CARGO_PKG_VERSION"));
             Ok(())

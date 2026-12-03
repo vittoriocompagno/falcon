@@ -2,7 +2,7 @@ use std::{
     error::Error,
     io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Stdio},
 };
 
 use serde_json::{Value, json};
@@ -15,8 +15,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        crate::supervisor::kill_group(&mut self.0);
     }
 }
 
@@ -56,9 +55,10 @@ pub(crate) fn run(
     model: &str,
     instructions: &str,
     prompt: &str,
+    timeout: u64,
 ) -> Result<Response> {
     let mut server = Server(
-        Command::new(command.unwrap_or(Path::new("codex")))
+        crate::supervisor::command(command.unwrap_or(Path::new("codex")), timeout)?
             .args(["app-server", "-c", "model_provider=\"openai\""])
             .current_dir(cwd)
             .env_remove("OPENAI_API_KEY")
@@ -91,7 +91,7 @@ pub(crate) fn run(
     )?;
     let mut turn_id: Option<String> = None;
     let mut answer: Option<String> = None;
-    let mut usage: Option<(i64, i64, i64, i64)> = None;
+    let mut usage: Option<(i64, i64, Option<i64>, i64)> = None;
     loop {
         let event = next(&mut stdout)?;
         if event["id"] == 3 {
@@ -130,7 +130,7 @@ pub(crate) fn run(
                 usage = Some((
                     get("inputTokens")?,
                     get("cachedInputTokens")?,
-                    get("cacheWriteInputTokens")?,
+                    t["cacheWriteInputTokens"].as_i64(),
                     get("outputTokens")?,
                 ));
             }
@@ -138,21 +138,27 @@ pub(crate) fn run(
                 if turn_id.as_deref() != p["turn"]["id"].as_str() {
                     return Err("Codex turn id mismatch".into());
                 }
-                if p["turn"]["status"] != "completed" {
-                    return Err(format!("Codex turn failed: {}", p["turn"]["error"]).into());
-                }
+                let error = if p["turn"]["status"] != "completed" {
+                    Some(format!("Codex turn failed: {}", p["turn"]["error"]))
+                } else {
+                    None
+                };
                 let (input, cache_read, cache_write, output) =
                     usage.ok_or("Codex completed without token usage")?;
                 return Ok(Response {
-                    text: answer.ok_or("Codex completed without an answer")?,
+                    text: if error.is_some() {
+                        answer.unwrap_or_default()
+                    } else {
+                        answer.ok_or("Codex completed without an answer")?
+                    },
                     model: Some(resolved_model.to_owned()),
-                    error: None,
+                    error,
                     usage: vec![Usage {
                         input,
                         cache_read,
-                        cache_write,
+                        cache_write: cache_write.unwrap_or(0),
                         output,
-                        cache_write_reported: true,
+                        cache_write_reported: cache_write.is_some(),
                     }],
                 });
             }

@@ -32,8 +32,13 @@ pub(crate) fn report(root: &Path, args: &[String]) -> Result<String, Box<dyn Err
         }
     }
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
-    let db =
-        Connection::open_with_flags(root.join(config.database), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let path = root.join(config.database);
+    let exists = path.try_exists()?;
+    let db = if exists {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+    } else {
+        Connection::open_in_memory()?
+    };
     for day in [from, to].into_iter().flatten() {
         let parsed: Option<String> =
             db.query_row("SELECT date(?1, '+0 days')", [day], |row| row.get(0))?;
@@ -43,6 +48,11 @@ pub(crate) fn report(root: &Path, args: &[String]) -> Result<String, Box<dyn Err
     }
     if matches!((from,to), (Some(start),Some(end)) if start > end) {
         return Err("--from must not be after --to".into());
+    }
+    if !exists {
+        return Ok(String::from(
+            "group\tkey\tinput\tcache_read\tcache_write\toutput\n",
+        ));
     }
     let has_reported = {
         let mut stmt = db.prepare("PRAGMA table_info(ledger)")?;
