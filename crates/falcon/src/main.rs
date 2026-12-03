@@ -1,5 +1,7 @@
 #[cfg(feature = "core")]
 mod core;
+#[cfg(feature = "plane")]
+mod delegation;
 #[cfg(feature = "mcp")]
 mod mcp;
 #[cfg(feature = "core")]

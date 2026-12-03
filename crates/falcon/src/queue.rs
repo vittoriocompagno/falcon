@@ -220,6 +220,10 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
                 )?;
             }
             tx.commit()?;
+            #[cfg(feature = "plane")]
+            if let Err(error) = crate::delegation::on_task_finished(root, id) {
+                eprintln!("falcon: task {id}: delegation wake-up failed: {error}");
+            }
         } else {
             tx.commit()?;
             thread::sleep(Duration::from_millis(200));

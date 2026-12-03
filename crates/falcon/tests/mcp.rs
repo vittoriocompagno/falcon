@@ -145,7 +145,7 @@ fn root_with_skills(extra_config: &str) -> (TempDir, TempDir) {
 }
 
 #[test]
-fn session_opens_with_skill_index_and_only_two_tools() {
+fn session_opens_with_skill_index_and_builtin_tools() {
     let (root, skills) = root_with_skills("");
     skill(skills.path(), "alpha", "First skill line.", "Alpha body.");
     skill(
@@ -160,7 +160,9 @@ fn session_opens_with_skill_index_and_only_two_tools() {
 
     let tools = server.tools();
 
-    assert_eq!(names(&tools), ["skill_load", "tools_open"]);
+    let names = names(&tools);
+    assert_eq!(names.first().map(String::as_str), Some("skill_load"));
+    assert!(names.iter().any(|name| name == "tools_open"), "{names:?}");
     let index = tools[0]["description"].as_str().unwrap();
     assert!(index.contains("alpha: First skill line."), "{index}");
     assert!(index.contains("beta: Long description word"), "{index}");
@@ -169,7 +171,7 @@ fn session_opens_with_skill_index_and_only_two_tools() {
     let beta_line = index.lines().find(|l| l.contains("beta:")).unwrap();
     assert!(beta_line.chars().count() <= 90, "{beta_line}");
     assert!(
-        serde_json::to_string(&tools).unwrap().len() < 2000,
+        serde_json::to_string(&tools).unwrap().len() < 4000,
         "session-open tool list must stay small"
     );
 }
@@ -271,7 +273,11 @@ fn extra_tools_stay_hidden_until_opened_then_list_changed_is_sent() {
     skill(skills.path(), "alpha", "First.", "Alpha body.");
     fs::write(skills.path().join("alpha/notes.md"), "Alpha notes.").unwrap();
     let mut server = Server::start(root.path());
-    let opener = server.tools()[1]["description"]
+    let opener = server
+        .tools()
+        .into_iter()
+        .find(|tool| tool["name"] == "tools_open")
+        .unwrap()["description"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -284,10 +290,9 @@ fn extra_tools_stay_hidden_until_opened_then_list_changed_is_sent() {
     assert_ne!(opened["result"]["isError"], true, "{opened}");
     let notification = server.receive();
     assert_eq!(notification["method"], "notifications/tools/list_changed");
-    assert_eq!(
-        names(&server.tools()),
-        ["skill_load", "tools_open", "skill_file"]
-    );
+    let names = names(&server.tools());
+    assert!(names.contains(&"skill_file".to_owned()), "{names:?}");
+    assert!(!names.contains(&"output_read".to_owned()), "{names:?}");
     let notes = text(&server.call("skill_file", json!({"skill":"alpha","file":"notes.md"})));
     assert_eq!(notes, "Alpha notes.");
     let escape = server.call("skill_file", json!({"skill":"alpha","file":"../../x"}));

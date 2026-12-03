@@ -35,6 +35,23 @@ On Unix the output directory is private (0700) and files are private (0600). The
 
 JSON-RPC input is limited to 4 MiB per line, excluding the newline. Oversized lines and invalid UTF-8 produce a parse error; the server remains available for the next message.
 
+## Delegation tools
+
+With the `plane` feature the server also offers `delegate`, `reply` and `task_status`, always visible.
+
+- `delegate(to, brief)` queues a task for agent `to` whose prompt is exactly `brief`: the specialist never sees the lead's history. The lead is told to end its turn; it does not wait with the model running.
+- When the specialist's task finishes, the daemon closes the delegation with its outcome (the text given to `reply`, else the task's response) and queues one new task for the lead with the brief and the outcome. That wake-up happens once, even if the task is retried or `reply` is called again. If the specialist delegated further during its task and did not reply, the delegation stays open and is answered by the specialist's own wake-up task.
+- `reply(delegation_id, text)` is accepted only from the recipient of an open delegation; the latest reply wins. `task_status(delegation_id)` shows status, depth and outcome, to the sender and the recipient only.
+
+Refused, as a tool error: delegating to yourself, to an unknown or invalid agent, back to the agent that delegated an open task to you, or beyond the depth limit. An agent's depth is the deepest open delegation it received (0 if none); a new delegation has that depth plus one.
+
+```toml
+[plane]
+max_delegation_depth = 3   # at least 1; 3 when the section or key is missing
+```
+
+State lives in the `delegations` table of the Falcon database: sender (the owner), recipient, brief, depth, the specialist's task, status (`open`, `completed`, `failed`), reply, outcome and the wake-up task.
+
 ## Adding a tool
 
 Add an entry to `TOOLS` in `crates/falcon/src/mcp.rs`: name, one-line summary, description, input schema and a call function `fn(&Context, &Value) -> Result<String, String>`. With `extra: true` the tool stays hidden until `tools_open` reveals it; the output cap applies to tools other than the bounded `output_read` reader.
