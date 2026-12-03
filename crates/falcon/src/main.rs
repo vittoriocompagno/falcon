@@ -1,5 +1,7 @@
 #[cfg(feature = "core")]
 mod core;
+#[cfg(feature = "mcp")]
+mod mcp;
 #[cfg(feature = "core")]
 mod queue;
 #[cfg(feature = "core")]
@@ -38,6 +40,8 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
     match args.as_slice() {
         #[cfg(feature = "core")]
         [cmd, rest @ ..] if cmd == "__supervise" => supervisor::run(rest),
+        #[cfg(feature = "mcp")]
+        [cmd, rest @ ..] if cmd == "__mcp" => mcp::run(rest),
         [arg] if arg == "--version" || arg == "-V" => {
             println!("falcon {}", env!("CARGO_PKG_VERSION"));
             Ok(())

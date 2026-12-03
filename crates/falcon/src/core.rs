@@ -36,11 +36,17 @@ pub(crate) struct WorkerResult {
     pub response: Response,
 }
 
-pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Result<WorkerResult> {
+/// Rejects agent names that are not one plain path component.
+pub(crate) fn single_component(agent_name: &str) -> Result<()> {
     let mut parts = Path::new(agent_name).components();
     if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
         return Err("agent name must be a single path component".into());
     }
+    Ok(())
+}
+
+pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Result<WorkerResult> {
+    single_component(agent_name)?;
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
     let dir = root.join(config.agents_dir).join(agent_name);
     let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
@@ -179,10 +185,7 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
 }
 
 pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String> {
-    let mut parts = Path::new(agent_name).components();
-    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
-        return Err("agent name must be a single path component".into());
-    }
+    single_component(agent_name)?;
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
     let agent_dir = root.join(config.agents_dir).join(agent_name);
     let instructions = fs::read_to_string(agent_dir.join("AGENTS.md"))?;
