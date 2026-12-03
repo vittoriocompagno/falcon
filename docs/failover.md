@@ -43,3 +43,18 @@ task	agent	status	attempts	worker	failover
 ```
 
 `falcon run` also prints `falcon: <worker>/<model> is out of quota, switching to <worker>/<model>` on stderr.
+
+## MCP and paid overage
+
+When `mcp = true` in `falcon.toml`, Falcon passes the MCP server to every Claude or Codex worker in the chain. A worker that does not support MCP must explicitly opt out in its own entry, or Falcon rejects the configuration before running any worker:
+
+```toml
+[[failover]]
+worker = "agy"
+model = "default"
+mcp = false
+```
+
+Each turn and its available ledger rows record `mcp_enabled`; `falcon status` displays `mcp on` or `mcp off` when MCP is enabled globally. Historical rows with no recorded value remain unknown.
+
+If Claude reports `isUsingOverage`, Falcon emits a warning on stderr and marks the turn and any reported usage rows as `overage`. `falcon status` also displays the warning. If the CLI reports no usage, Falcon records the flag on the turn without inventing token counts.
