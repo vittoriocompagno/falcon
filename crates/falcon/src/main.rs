@@ -8,8 +8,12 @@ mod mcp;
 mod queue;
 #[cfg(feature = "core")]
 mod routines;
+#[cfg(feature = "sites")]
+mod sites;
 #[cfg(feature = "core")]
 mod supervisor;
+#[cfg(feature = "tables")]
+mod tables;
 #[cfg(feature = "telegram")]
 mod telegram;
 #[cfg(feature = "telegram")]

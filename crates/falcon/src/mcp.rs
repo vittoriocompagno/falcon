@@ -711,6 +711,10 @@ fn module_tools() -> impl Iterator<Item = &'static Tool> {
     let tools = tools.chain(crate::delegation::tools());
     #[cfg(feature = "websearch")]
     let tools = tools.chain(crate::websearch::tools());
+    #[cfg(feature = "tables")]
+    let tools = tools.chain(crate::tables::tools());
+    #[cfg(feature = "sites")]
+    let tools = tools.chain(crate::sites::tools());
     tools
 }
 

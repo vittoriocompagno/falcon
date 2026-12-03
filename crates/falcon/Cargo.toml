@@ -21,6 +21,8 @@ websearch = ["mcp", "dep:reqwest", "dep:readabilityrs", "dep:scraper"]
 voice = []
 twig = ["core", "dep:serde_json"]
 sandbox = []
+tables = ["mcp"]
+sites = ["mcp"]
 
 [dependencies]
 rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
