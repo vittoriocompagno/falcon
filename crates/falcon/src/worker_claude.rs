@@ -6,7 +6,7 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::core::Response;
+use crate::core::{Response, Usage as LedgerUsage};
 
 #[derive(Deserialize)]
 struct Usage {
@@ -92,9 +92,8 @@ pub(crate) fn run(
         .ok_or("Claude input count overflow")?;
     Ok(Response {
         text: result.result,
-        input,
-        cache_read: usage.cache_read_input_tokens,
-        cache_write: usage.cache_creation_input_tokens,
-        output: usage.output_tokens,
+        model: None,
+        error: None,
+        usage: vec![LedgerUsage { input, cache_read: usage.cache_read_input_tokens, cache_write: usage.cache_creation_input_tokens, output: usage.output_tokens, cache_write_reported: true }],
     })
 }

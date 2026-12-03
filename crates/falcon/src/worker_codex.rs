@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::core::Response;
+use crate::core::{Response, Usage};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -146,10 +146,8 @@ pub(crate) fn run(
                 return Ok(Response {
                     text: answer.ok_or("Codex completed without an answer")?,
                     model: Some(resolved_model.to_owned()),
-                    input,
-                    cache_read,
-                    cache_write,
-                    output,
+                    error: None,
+                    usage: vec![Usage { input, cache_read, cache_write, output, cache_write_reported: true }],
                 });
             }
             _ => {}

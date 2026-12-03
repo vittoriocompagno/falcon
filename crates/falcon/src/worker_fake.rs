@@ -2,7 +2,7 @@ use std::{error::Error, fs, path::Path};
 
 use serde::Deserialize;
 
-use crate::core::Response;
+use crate::core::{Response, Usage};
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -33,9 +33,13 @@ pub(crate) fn run(
     Ok(Response {
         text: fixture.response,
         model: None,
-        input: fixture.input,
-        cache_read: fixture.cache_read,
-        cache_write: fixture.cache_write,
-        output: fixture.output,
+        error: None,
+        usage: vec![Usage {
+            input: fixture.input,
+            cache_read: fixture.cache_read,
+            cache_write: fixture.cache_write,
+            output: fixture.output,
+            cache_write_reported: true,
+        }],
     })
 }

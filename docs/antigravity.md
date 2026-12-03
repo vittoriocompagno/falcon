@@ -1,0 +1,12 @@
+# Antigravity worker
+
+Build with `--features worker-agy` and install the official `agy` CLI with a working login. Set the agent's `agent.toml` to:
+
+```toml
+worker = "agy"
+model = "gemini-4-neon-low"
+```
+
+`model = "default"` leaves model choice to the CLI. `binary` is an optional path to the executable, for instance in offline tests. Falcon sends the content of `AGENTS.md` and the task to `agy -p` as one autonomous agent task, not as individual model inference calls. It does not read authentication credentials. The command uses `--output-format stream-json`, a 120-second print timeout and closed stdin. CLI configuration and permissions remain the user's responsibility.
+
+Each completed usage-bearing step produces a ledger row; the cumulative final result is never added again. Input is kept at full price, cache read separately. If a step has no `cache_write_tokens`, the numeric column is 0 for compatibility and `cache_write_reported` is 0: the value is unknown, not a measured zero. A true `cache_write_reported` means it was provided. Missing step usage or final success produces an error instead of invented token counts. If a task fails after reporting usage, the task is marked failed and the completed step rows remain in the ledger. Existing ledgers get the new flag with a default of 1.
