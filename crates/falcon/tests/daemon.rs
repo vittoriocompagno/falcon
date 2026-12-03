@@ -294,7 +294,7 @@ fn expired_lease_taken_by_another_owner_keeps_usage_as_superseded() {
     );
 }
 
-#[cfg(all(target_os = "linux", feature = "worker-claude"))]
+#[cfg(all(unix, feature = "worker-claude"))]
 #[test]
 fn daemon_kill_stops_worker_process_tree() {
     use std::os::unix::fs::PermissionsExt;
@@ -354,12 +354,14 @@ fn daemon_kill_stops_worker_process_tree() {
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut alive;
     loop {
-        let path = format!("/proc/{}/stat", pid.trim());
-        alive = fs::read_to_string(path)
-            .map(|s| {
-                !s.split_whitespace()
-                    .nth(2)
-                    .is_some_and(|state| state == "Z")
+        alive = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .map(|out| {
+                out.status.success()
+                    && !String::from_utf8_lossy(&out.stdout)
+                        .trim_start()
+                        .starts_with('Z')
             })
             .unwrap_or(false);
         if !alive || Instant::now() >= deadline {
@@ -431,4 +433,84 @@ fn expired_task_stops_at_configured_attempt_limit() {
         .query_row("SELECT attempts FROM tasks", [], |r| r.get(0))
         .unwrap();
     assert_eq!(attempts, 2);
+}
+
+#[test]
+fn invalid_agent_does_not_stop_daemon_and_enqueue_rejects_it() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let root = tempdir().unwrap();
+    let good = root.path().join("agents/good");
+    let bad = root.path().join("agents/bad");
+    fs::create_dir_all(&good).unwrap();
+    fs::create_dir_all(&bad).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\n",
+    )
+    .unwrap();
+    fs::write(good.join("AGENTS.md"), "ok").unwrap();
+    fs::write(
+        good.join("agent.toml"),
+        "worker='fake'\nmodel='fake'\nresponse_file='response.toml'\n",
+    )
+    .unwrap();
+    fs::write(
+        good.join("response.toml"),
+        "response='ok'\ninput=1\ncache_read=0\ncache_write=0\noutput=1\n",
+    )
+    .unwrap();
+    fs::write(
+        bad.join("agent.toml"),
+        "worker='nonexistent'\nmodel='bad'\n",
+    )
+    .unwrap();
+    let execute = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_falcon"))
+            .current_dir(root.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let invalid = execute(&["enqueue", "--agent", "bad", "hi"]);
+    assert!(!invalid.status.success(), "invalid agent accepted");
+    assert!(
+        execute(&["enqueue", "--agent", "good", "hi"])
+            .status
+            .success()
+    );
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .arg("daemon")
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let completed = loop {
+        let db = Connection::open(root.path().join("falcon.db")).unwrap();
+        let status: String = db
+            .query_row("SELECT status FROM tasks WHERE agent='good'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        if status == "completed" {
+            break true;
+        }
+        if daemon.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(30));
+    };
+    if daemon.try_wait().unwrap().is_none() {
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+    }
+    assert!(completed, "invalid agent stopped other tasks");
+    let status = execute(&["status"]);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        text.contains("bad") && text.contains("worker unavailable"),
+        "{text}"
+    );
 }

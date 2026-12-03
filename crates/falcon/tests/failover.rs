@@ -410,7 +410,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"ok","usage":{"input_t
 }
 
 #[test]
-fn daemon_rejects_unknown_failover_at_startup() {
+fn invalid_failover_is_excluded_and_listed_in_status() {
     let setup = Setup::new(
         "worker='fake'\nmodel='fake'\nresponse_file='fallback0.toml'",
         &[BACKUP],
@@ -421,23 +421,14 @@ fn daemon_rejects_unknown_failover_at_startup() {
         "worker='nope'\nmodel='backup-0'",
     );
     fs::write(path, toml).unwrap();
-    let mut daemon = setup
-        .falcon(&["daemon"])
-        .stderr(Stdio::piped())
-        .spawn()
+    let out = setup
+        .falcon(&["enqueue", "--agent", "tester", "hi"])
+        .output()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while daemon.try_wait().unwrap().is_none() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    if daemon.try_wait().unwrap().is_none() {
-        daemon.kill().unwrap();
-        let _ = daemon.wait();
-        panic!("daemon did not reject invalid configuration");
-    }
-    let out = daemon.wait_with_output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("worker unavailable: nope"));
+    let status = setup.falcon(&["status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("worker unavailable: nope"));
 }
 
 #[test]
