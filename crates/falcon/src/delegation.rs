@@ -4,7 +4,9 @@
 //! turn. Each delegation is a row of `delegations` tied to the specialist's task in
 //! the queue; the specialist's prompt is the brief alone. When that task finishes,
 //! the daemon calls [`on_task_finished`], which closes the delegation with its
-//! outcome and queues one new task for the lead: the wake-up.
+//! outcome and queues one new task for the lead: the wake-up. A daemon that stops
+//! between the end of a task and its wake-up catches up at its next start
+//! ([`recover`]).
 
 #[cfg(feature = "mcp")]
 use crate::mcp::{Context, Outcome, Tool};
@@ -28,6 +30,7 @@ fn database(root: &Path) -> Result<Connection> {
            brief TEXT NOT NULL,
            depth INTEGER NOT NULL,
            origin_task INTEGER REFERENCES tasks(id),
+           root_task INTEGER REFERENCES tasks(id),
            task_id INTEGER NOT NULL REFERENCES tasks(id),
            status TEXT NOT NULL DEFAULT 'open',
            reply TEXT,
@@ -37,7 +40,37 @@ fn database(root: &Path) -> Result<Connection> {
          );
          CREATE INDEX IF NOT EXISTS delegations_task ON delegations(task_id, status);",
     )?;
+    // Databases created before `root_task` existed.
+    let has_root: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('delegations') WHERE name = 'root_task')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_root {
+        db.execute_batch("ALTER TABLE delegations ADD COLUMN root_task INTEGER")?;
+    }
     Ok(db)
+}
+
+/// Answers the open delegations whose task already finished: the daemon stopped
+/// after the task ended and before its wake-up. Called when the daemon starts;
+/// each delegation still closes once, since [`on_task_finished`] only closes open
+/// ones. Returns how many tasks it looked at.
+pub(crate) fn recover(root: &Path) -> Result<usize> {
+    let db = database(root)?;
+    let tasks: Vec<i64> = db
+        .prepare(
+            "SELECT DISTINCT d.task_id FROM delegations d JOIN tasks t ON t.id = d.task_id
+             WHERE d.status = 'open' AND t.status IN ('completed', 'failed')
+             ORDER BY d.task_id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(db);
+    for task in &tasks {
+        on_task_finished(root, *task)?;
+    }
+    Ok(tasks.len())
 }
 
 /// Closes the open delegations answered by task `task_id` and wakes their senders.
@@ -130,6 +163,10 @@ fn close(tx: &Transaction<'_>, id: i64, status: &str, outcome: &str) -> Result<(
 #[cfg(feature = "mcp")]
 const DEFAULT_MAX_DEPTH: i64 = 3;
 
+/// Default `max_delegations_per_task` when `[plane]` or the key is missing.
+#[cfg(feature = "mcp")]
+const DEFAULT_MAX_DELEGATIONS: i64 = 5;
+
 /// The part of `falcon.toml` this module reads.
 #[cfg(feature = "mcp")]
 #[derive(Deserialize)]
@@ -144,6 +181,18 @@ struct File {
 struct Plane {
     #[serde(default = "default_max_depth")]
     max_delegation_depth: i64,
+    #[serde(default = "default_max_delegations")]
+    max_delegations_per_task: i64,
+}
+
+#[cfg(feature = "mcp")]
+impl Default for Plane {
+    fn default() -> Self {
+        Self {
+            max_delegation_depth: DEFAULT_MAX_DEPTH,
+            max_delegations_per_task: DEFAULT_MAX_DELEGATIONS,
+        }
+    }
 }
 
 #[cfg(feature = "mcp")]
@@ -152,21 +201,29 @@ fn default_max_depth() -> i64 {
 }
 
 #[cfg(feature = "mcp")]
-fn max_depth(root: &Path) -> std::result::Result<i64, String> {
+fn default_max_delegations() -> i64 {
+    DEFAULT_MAX_DELEGATIONS
+}
+
+/// The `[plane]` limits, checked: both at least 1.
+#[cfg(feature = "mcp")]
+fn limits(root: &Path) -> std::result::Result<Plane, String> {
     let text = std::fs::read_to_string(root.join("falcon.toml"))
         .map_err(|_| "cannot read falcon.toml".to_owned())?;
     let file: File = toml::from_str(&text)
         .map_err(|e| format!("invalid [plane] section in falcon.toml: {}", e.message()))?;
-    let depth = file
-        .plane
-        .map_or(DEFAULT_MAX_DEPTH, |plane| plane.max_delegation_depth);
-    if depth < 1 {
-        return Err(
-            "invalid [plane] section in falcon.toml: max_delegation_depth must be at least 1"
-                .into(),
-        );
+    let plane = file.plane.unwrap_or_default();
+    for (key, value) in [
+        ("max_delegation_depth", plane.max_delegation_depth),
+        ("max_delegations_per_task", plane.max_delegations_per_task),
+    ] {
+        if value < 1 {
+            return Err(format!(
+                "invalid [plane] section in falcon.toml: {key} must be at least 1"
+            ));
+        }
     }
-    Ok(depth)
+    Ok(plane)
 }
 
 #[cfg(feature = "mcp")]
@@ -242,7 +299,8 @@ fn delegate(context: &Context, arguments: &Value) -> Outcome {
     if brief.trim().is_empty() {
         return Err("the brief must not be empty".into());
     }
-    let max = max_depth(&context.root)?;
+    let limits = limits(&context.root)?;
+    let max = limits.max_delegation_depth;
     if crate::core::validate_agent(&context.root, to).is_err() {
         return Err(format!("unknown or invalid agent: {to}"));
     }
@@ -250,17 +308,32 @@ fn delegate(context: &Context, arguments: &Value) -> Outcome {
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(internal)?;
-    let (depth, back): (i64, bool) = tx
+    let depth: i64 = tx
         .query_row(
-            "SELECT COALESCE(MAX(depth), 0), COALESCE(MAX(sender = ?2), 0)
-             FROM delegations WHERE recipient = ?1 AND status = 'open'",
+            "SELECT COALESCE(MAX(depth), 0) FROM delegations WHERE recipient = ?1 AND status = 'open'",
+            [caller],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    // Every agent above the caller in a chain of open delegations: delegating to
+    // one of them would send the work back up instead of answering it.
+    let back: bool = tx
+        .query_row(
+            "WITH RECURSIVE up(agent) AS (
+               SELECT sender FROM delegations WHERE recipient = ?1 AND status = 'open'
+               UNION
+               SELECT d.sender FROM delegations d JOIN up ON d.recipient = up.agent
+                WHERE d.status = 'open'
+             )
+             SELECT EXISTS(SELECT 1 FROM up WHERE agent = ?2)",
             params![caller, to],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .map_err(internal)?;
     if back {
         return Err(format!(
-            "cannot delegate back to {to}: it delegated to you; use reply instead"
+            "cannot delegate back to {to}: it is waiting, directly or through other agents, \
+             for a delegation you are answering; use reply instead"
         ));
     }
     if depth + 1 > max {
@@ -268,15 +341,63 @@ fn delegate(context: &Context, arguments: &Value) -> Outcome {
             "delegation depth limit reached: at most {max} levels (max_delegation_depth)"
         ));
     }
-    // The caller's running task, if any: its answer waits for this delegation.
-    let origin: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM tasks WHERE agent = ?1 AND status = 'running' ORDER BY id DESC LIMIT 1",
-            [caller],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(internal)?;
+    // The caller's current task: the one the worker named with `--task`, when it is
+    // a running task of the caller; otherwise its most recent running task, if any.
+    // Its answer waits for this delegation.
+    let named: Option<i64> = match context.task {
+        Some(task) => tx
+            .query_row(
+                "SELECT id FROM tasks WHERE id = ?1 AND agent = ?2 AND status = 'running'",
+                params![task, caller],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?,
+        None => None,
+    };
+    let origin: Option<i64> = match named {
+        Some(task) => Some(task),
+        None => tx
+            .query_row(
+                "SELECT id FROM tasks WHERE agent = ?1 AND status = 'running' ORDER BY id DESC LIMIT 1",
+                [caller],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?,
+    };
+    // The task the whole exchange started from: wake-ups and sub-delegations count
+    // against the cap of the task that began it.
+    let root_task: Option<i64> = match origin {
+        Some(task) => tx
+            .query_row(
+                "SELECT COALESCE(
+                   (SELECT COALESCE(root_task, origin_task) FROM delegations
+                     WHERE task_id = ?1 OR wake_task = ?1 ORDER BY id LIMIT 1),
+                   ?1)",
+                [task],
+                |r| r.get(0),
+            )
+            .map_err(internal)?,
+        None => None,
+    };
+    if let Some(task) = root_task {
+        let count: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM delegations WHERE root_task = ?1",
+                [task],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if count >= limits.max_delegations_per_task {
+            return Err(format!(
+                "delegation limit reached: at most {} delegations for one task, \
+                 counting wake-ups and sub-delegations (max_delegations_per_task); \
+                 finish the work yourself or reply with what you have",
+                limits.max_delegations_per_task
+            ));
+        }
+    }
     // The specialist's task and the delegation are written together, so the daemon
     // never finishes a task whose delegation does not exist yet.
     tx.execute(
@@ -286,9 +407,9 @@ fn delegate(context: &Context, arguments: &Value) -> Outcome {
     .map_err(internal)?;
     let task = tx.last_insert_rowid();
     tx.execute(
-        "INSERT INTO delegations(sender, recipient, brief, depth, origin_task, task_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![caller, to, brief, depth + 1, origin, task],
+        "INSERT INTO delegations(sender, recipient, brief, depth, origin_task, root_task, task_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![caller, to, brief, depth + 1, origin, root_task, task],
     )
     .map_err(internal)?;
     let id = tx.last_insert_rowid();

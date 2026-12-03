@@ -40,17 +40,20 @@ JSON-RPC input is limited to 4 MiB per line, excluding the newline. Oversized li
 With the `plane` feature the server also offers `delegate`, `reply` and `task_status`, always visible.
 
 - `delegate(to, brief)` queues a task for agent `to` whose prompt is exactly `brief`: the specialist never sees the lead's history. The lead is told to end its turn; it does not wait with the model running.
-- When the specialist's task finishes, the daemon closes the delegation with its outcome (the text given to `reply`, else the task's response) and queues one new task for the lead with the brief and the outcome. That wake-up happens once, even if the task is retried or `reply` is called again. If the specialist delegated further during its task and did not reply, the delegation stays open and is answered by the specialist's own wake-up task.
+- When the specialist's task finishes, the daemon closes the delegation with its outcome (the text given to `reply`, else the task's response) and queues one new task for the lead with the brief and the outcome. That wake-up happens once, even if the task is retried or `reply` is called again. If the daemon stops after the task ended and before the wake-up, the next daemon start closes the delegation and wakes the lead. If the specialist delegated further during its task and did not reply, the delegation stays open and is answered by the specialist's own wake-up task.
 - `reply(delegation_id, text)` is accepted only from the recipient of an open delegation; the latest reply wins. `task_status(delegation_id)` shows status, depth and outcome, to the sender and the recipient only.
 
-Refused, as a tool error: delegating to yourself, to an unknown or invalid agent, back to the agent that delegated an open task to you, or beyond the depth limit. An agent's depth is the deepest open delegation it received (0 if none); a new delegation has that depth plus one.
+A delegation belongs to the task of the session that made it: Falcon starts the server with `--task <id>` for each worker session, so an agent with two running tasks (daemon and `falcon run` or Telegram) answers the right one. Without `--task`, or when that id is not a running task of the agent, the agent's most recent running task is used.
+
+Refused, as a tool error: delegating to yourself, to an unknown or invalid agent, to any agent above you in a chain of open delegations (directly or through others, such as lead -> specialist -> third -> lead), beyond the depth limit, or beyond the delegation cap. An agent's depth is the deepest open delegation it received (0 if none); a new delegation has that depth plus one. The cap counts every delegation that descends from the task that started the exchange, wake-ups and sub-delegations included; delegations made with no running task are not counted.
 
 ```toml
 [plane]
-max_delegation_depth = 3   # at least 1; 3 when the section or key is missing
+max_delegation_depth = 3       # at least 1; 3 when the section or key is missing
+max_delegations_per_task = 5   # at least 1; 5 when the section or key is missing
 ```
 
-State lives in the `delegations` table of the Falcon database: sender (the owner), recipient, brief, depth, the specialist's task, status (`open`, `completed`, `failed`), reply, outcome and the wake-up task.
+State lives in the `delegations` table of the Falcon database: sender (the owner), recipient, brief, depth, the sender's task and the task that started the exchange, the specialist's task, status (`open`, `completed`, `failed`), reply, outcome and the wake-up task.
 
 ## Adding a tool
 

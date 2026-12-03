@@ -100,7 +100,8 @@ pub(crate) struct Chain {
     pub error: Option<Box<dyn Error>>,
 }
 
-/// How a worker CLI starts Falcon's MCP server: `falcon __mcp --root .. --agent ..`.
+/// How a worker CLI starts Falcon's MCP server:
+/// `falcon __mcp --root .. --agent .. [--task ..]`.
 #[cfg_attr(
     not(any(feature = "worker-claude", feature = "worker-codex")),
     allow(dead_code)
@@ -127,6 +128,14 @@ impl McpServer {
                 .map(String::from)
                 .to_vec(),
         }))
+    }
+
+    /// Tells the server which task the session works on, so tools that depend on
+    /// the current task (such as `delegate`) do not have to guess it.
+    fn for_task(mut self, task_id: i64) -> Self {
+        self.args.push("--task".into());
+        self.args.push(task_id.to_string());
+        self
     }
 }
 
@@ -210,7 +219,7 @@ pub(crate) fn idle_compaction_agents(root: &Path) -> Result<Vec<String>> {
     Ok(enabled)
 }
 
-pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Chain {
+pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str, task_id: i64) -> Chain {
     let loaded: Result<(PathBuf, String, Agent, u64, Option<McpServer>)> = (|| {
         let mut parts = Path::new(agent_name).components();
         if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
@@ -223,6 +232,7 @@ pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Chain {
         agent.validate()?;
         let mcp = McpServer::configured(&config, root, agent_name)?;
         validate_mcp(&agent, mcp.is_some())?;
+        let mcp = mcp.map(|server| server.for_task(task_id));
         Ok((dir, instructions, agent, config.worker_timeout_seconds, mcp))
     })();
     match loaded {
@@ -514,6 +524,7 @@ pub(crate) fn run_observed(
     )?;
     let task_id = db.last_insert_rowid();
     started(task_id);
+    let mcp = mcp.map(|server| server.for_task(task_id));
     let chain = run_chain(
         &agent,
         root,

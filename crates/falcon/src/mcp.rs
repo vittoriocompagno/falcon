@@ -47,6 +47,9 @@ pub(crate) struct Context {
     pub(crate) root: PathBuf,
     /// The agent whose session this server serves.
     pub(crate) agent: String,
+    /// The task the session works on, when the worker passed `--task`.
+    #[cfg_attr(not(feature = "plane"), allow(dead_code))]
+    pub(crate) task: Option<i64>,
     skills: Option<PathBuf>,
     output_root: PathBuf,
     output_dir: PathBuf,
@@ -107,11 +110,17 @@ fn string_args(names: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":names})
 }
 
-/// Runs the server for `--root <dir> --agent <name>` until stdin closes.
+/// Runs the server for `--root <dir> --agent <name> [--task <id>]` until stdin closes.
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    let (root, agent) = match args {
-        [r, root, a, agent] if r == "--root" && a == "--agent" => (Path::new(root), agent),
-        _ => return Err("usage: falcon __mcp --root <dir> --agent <name>".into()),
+    const USAGE: &str = "usage: falcon __mcp --root <dir> --agent <name> [--task <id>]";
+    let (root, agent, task) = match args {
+        [r, root, a, agent] if r == "--root" && a == "--agent" => (Path::new(root), agent, None),
+        [r, root, a, agent, t, task] if r == "--root" && a == "--agent" && t == "--task" => (
+            Path::new(root),
+            agent,
+            Some(task.parse::<i64>().map_err(|_| USAGE)?),
+        ),
+        _ => return Err(USAGE.into()),
     };
     crate::core::single_component(agent)?;
     let root = root.canonicalize()?;
@@ -132,6 +141,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         context: Context {
             root: root.to_path_buf(),
             agent: agent.clone(),
+            task,
             skills: config.skills_dir.map(|dir| resolve(&root, &dir)),
             output_root: output_root.clone(),
             output_dir: output_dir.clone(),

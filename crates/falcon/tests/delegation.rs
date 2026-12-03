@@ -23,10 +23,24 @@ struct Session {
 
 impl Session {
     fn start(root: &Path, agent: &str) -> Session {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        Session::spawn(root, agent, None)
+    }
+
+    /// A session whose worker named its task with `--task`, as Falcon's workers do.
+    fn for_task(root: &Path, agent: &str, task: i64) -> Session {
+        Session::spawn(root, agent, Some(task))
+    }
+
+    fn spawn(root: &Path, agent: &str, task: Option<i64>) -> Session {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_falcon"));
+        command
             .args(["__mcp", "--root"])
             .arg(root)
-            .args(["--agent", agent])
+            .args(["--agent", agent]);
+        if let Some(task) = task {
+            command.args(["--task", &task.to_string()]);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -321,7 +335,11 @@ fn delegation_depth_stops_at_the_configured_maximum() {
 
 #[test]
 fn bad_plane_config_is_refused() {
-    for plane in ["max_delegation_depth = 0\n", "max_depth = 3\n"] {
+    for plane in [
+        "max_delegation_depth = 0\n",
+        "max_delegations_per_task = 0\n",
+        "max_depth = 3\n",
+    ] {
         let root = root(plane, &[("capofila", "a", 0), ("specialista", "b", 0)]);
         let (text, error) = Session::start(root.path(), "capofila").delegate("specialista", "x");
         assert!(error, "{plane}: {text}");
@@ -549,4 +567,209 @@ fn lead_is_woken_when_the_delegated_task_runs_out_of_attempts() {
         )
         .unwrap();
     assert!(wake.contains("is failed"), "{wake}");
+}
+
+/// B11-1. The specialist also has another running task (a `falcon run` or Telegram
+/// turn, newer than the delegated one). Its sub-delegation belongs to the task its
+/// session named, so the lead is answered only after the third agent.
+#[test]
+fn sub_delegation_belongs_to_the_named_task_when_the_agent_runs_two() {
+    let root = root(
+        "",
+        &[
+            ("capofila", "lead woken", 0),
+            ("specialista", "specialist answer", 1500),
+            ("terzo", "third answer", 0),
+        ],
+    );
+    let (text, _) = Session::start(root.path(), "capofila").delegate("specialista", "Big job.");
+    let outer = delegation_id(&text);
+    let db = db(&root);
+    let _daemon = Daemon::start(root.path());
+    wait_for(
+        &db,
+        "the specialist turn",
+        "SELECT status = 'running' FROM tasks WHERE id = 1",
+    );
+    // A second running task of the specialist, outside the daemon.
+    db.execute(
+        "INSERT INTO tasks(agent, prompt, status) VALUES ('specialista', 'other chat', 'running')",
+        [],
+    )
+    .unwrap();
+    let (text, error) =
+        Session::for_task(root.path(), "specialista", 1).delegate("terzo", "Small job.");
+    assert!(!error, "{text}");
+    let inner = delegation_id(&text);
+    let origin: i64 = db
+        .query_row(
+            "SELECT origin_task FROM delegations WHERE id = ?1",
+            [inner],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        origin, 1,
+        "the sub-delegation belongs to the delegated task"
+    );
+
+    wait_for(
+        &db,
+        "the wake-up of the lead",
+        "SELECT count(*) = 1 AND min(status = 'completed') FROM tasks WHERE agent = 'capofila'",
+    );
+    let agents: Vec<String> = db
+        .prepare("SELECT agent FROM tasks ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        agents,
+        [
+            "specialista",
+            "specialista",
+            "terzo",
+            "specialista",
+            "capofila"
+        ],
+        "the lead wakes after the third agent answered the specialist"
+    );
+    let (status, outcome): (String, String) = db
+        .query_row(
+            "SELECT status, outcome FROM delegations WHERE id = ?1",
+            [outer],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "completed");
+    assert_eq!(outcome, "specialist answer");
+}
+
+/// B11-2. The daemon stopped after the delegated task was marked completed and
+/// before the wake-up: the next daemon wakes the lead, once.
+#[test]
+fn daemon_start_wakes_the_lead_of_a_task_finished_before_a_crash() {
+    let root = root(
+        "",
+        &[("capofila", "lead woken", 0), ("specialista", "s", 0)],
+    );
+    let (text, error) =
+        Session::start(root.path(), "capofila").delegate("specialista", "Quick job.");
+    assert!(!error, "{text}");
+    let id = delegation_id(&text);
+    let db = db(&root);
+    // What the daemon had committed when it died: the task done, the delegation open.
+    db.execute("UPDATE tasks SET status = 'completed' WHERE id = 1", [])
+        .unwrap();
+
+    for _ in 0..2 {
+        let daemon = Daemon::start(root.path());
+        wait_for(
+            &db,
+            "the wake-up of the lead",
+            "SELECT count(*) = 1 AND min(status = 'completed') FROM tasks WHERE agent = 'capofila'",
+        );
+        thread::sleep(Duration::from_millis(800));
+        drop(daemon);
+    }
+    let (status, wakes): (String, i64) = db
+        .query_row(
+            "SELECT status, (SELECT count(*) FROM tasks WHERE agent = 'capofila')
+             FROM delegations WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "completed");
+    assert_eq!(wakes, 1, "one wake-up across two daemon starts");
+}
+
+/// M11-1. Work cannot go back up the chain through another agent:
+/// lead -> specialist -> third -> lead is refused.
+#[test]
+fn delegation_back_up_the_chain_is_refused() {
+    let root = root(
+        "",
+        &[
+            ("capofila", "a", 0),
+            ("specialista", "b", 0),
+            ("terzo", "c", 0),
+            ("quarto", "d", 0),
+        ],
+    );
+    let (text, error) = Session::start(root.path(), "capofila").delegate("specialista", "one");
+    assert!(!error, "{text}");
+    let (text, error) = Session::start(root.path(), "specialista").delegate("terzo", "two");
+    assert!(!error, "{text}");
+    let mut third = Session::start(root.path(), "terzo");
+    for up in ["capofila", "specialista"] {
+        let (text, error) = third.delegate(up, "back");
+        assert!(error, "{up}: {text}");
+        assert!(text.contains("back") && text.contains(up), "{text}");
+    }
+    let (text, error) = third.delegate("quarto", "down");
+    assert!(!error, "{text}");
+    let count: i64 = db(&root)
+        .query_row("SELECT count(*) FROM delegations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 3);
+}
+
+/// M11-2. A lead that delegates again at every wake-up stops at the cap of the task
+/// that started the exchange.
+#[test]
+fn delegations_stop_at_the_cap_of_the_original_task() {
+    let root = root(
+        "max_delegations_per_task = 2
+",
+        &[
+            ("capofila", "lead turn", 1500),
+            ("specialista", "specialist answer", 0),
+        ],
+    );
+    enqueue(&root, "capofila", "start");
+    let db = db(&root);
+    let _daemon = Daemon::start(root.path());
+    let mut lead_task = 1;
+    for round in 0..3 {
+        wait_for(
+            &db,
+            "a lead turn",
+            &format!("SELECT status = 'running' FROM tasks WHERE id = {lead_task}"),
+        );
+        let (text, error) =
+            Session::for_task(root.path(), "capofila", lead_task).delegate("specialista", "again");
+        if round < 2 {
+            assert!(!error, "round {round}: {text}");
+            let id = delegation_id(&text);
+            wait_for(
+                &db,
+                "the wake-up",
+                &format!("SELECT wake_task IS NOT NULL FROM delegations WHERE id = {id}"),
+            );
+            lead_task = db
+                .query_row(
+                    "SELECT wake_task FROM delegations WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        } else {
+            assert!(error, "{text}");
+            assert!(
+                text.contains("max_delegations_per_task") && text.contains('2'),
+                "{text}"
+            );
+        }
+    }
+    let roots: Vec<i64> = db
+        .prepare("SELECT root_task FROM delegations ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(roots, [1, 1]);
 }

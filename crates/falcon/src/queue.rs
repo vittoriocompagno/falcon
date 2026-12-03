@@ -159,6 +159,11 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
             "falcon: idle compaction enabled for agent {name}: idle sessions are summarized by paid requests to loop/{model}"
         );
     }
+    // Delegations whose task finished while no daemon could wake their sender.
+    #[cfg(feature = "plane")]
+    if let Err(error) = crate::delegation::recover(root) {
+        eprintln!("falcon: delegation recovery failed: {error}");
+    }
     crate::routines::start(root, &path)?;
     #[cfg(feature = "worker-loop")]
     let mut next_compaction = std::time::Instant::now();
@@ -210,7 +215,7 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
                     }
                 }
             });
-            let chain = crate::core::run_worker(root, &agent, &prompt);
+            let chain = crate::core::run_worker(root, &agent, &prompt, id);
             let _ = stop.send(());
             let _ = heartbeat.join();
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

@@ -114,6 +114,8 @@ fn claude_session_gets_the_falcon_server_when_enabled() {
     assert_eq!(lines[allowed + 1], "mcp__falcon");
     let tools_flag = lines.iter().position(|a| *a == "--tools").unwrap();
     assert_eq!(lines[tools_flag + 1], "");
+    // The server knows the task of the session: `falcon run` made task 1.
+    assert!(args.contains(r#""--task","1""#), "{args}");
     assert!(!root.path().join(".claude").exists());
 }
 
