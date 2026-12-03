@@ -23,6 +23,17 @@ fn main() {
 }
 
 fn execute() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(all(feature = "core", unix))]
+    {
+        // SAFETY: restore the standard disposition before spawning any threads.
+        if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+            return Err(format!(
+                "restoring SIGCHLD failed: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "core")]

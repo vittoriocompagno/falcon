@@ -410,3 +410,54 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input
     kill_pidfile(root.path());
     assert!(!alive, "worker group member survived a finished turn");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inherited_ignored_sigchld_does_not_hang_run() {
+    use std::{
+        os::unix::process::CommandExt,
+        thread,
+        time::{Duration, Instant},
+    };
+    let root = claude_fixture(
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}'\n",
+        30,
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_falcon"));
+    command
+        .current_dir(root.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args(["run", "--agent", "tester", "hello"]);
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.expect("falcon hung with SIGCHLD ignored").success());
+    let db = Connection::open(root.path().join("falcon.db")).unwrap();
+    let status: String = db
+        .query_row("SELECT status FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "completed");
+}

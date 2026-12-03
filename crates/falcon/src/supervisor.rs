@@ -84,7 +84,7 @@ enum Event {
     StdoutEnd,
     Stderr(Vec<u8>),
     StderrEnd,
-    Exited,
+    Exited(Result<(), String>),
 }
 
 /// A worker started under the supervisor, read line by line with a hard deadline.
@@ -104,6 +104,8 @@ pub(crate) struct Supervised {
     deadline: Instant,
     exited_at: Option<Instant>,
     status: Option<ExitStatus>,
+    wait_error: Option<String>,
+    scanned: usize,
     stdout_open: bool,
     stderr_open: bool,
     pending: Vec<u8>,
@@ -115,6 +117,7 @@ pub(crate) struct Supervised {
 #[cfg(any(feature = "worker-claude", feature = "worker-agy"))]
 pub(crate) struct Finished {
     pub status: Option<ExitStatus>,
+    wait_error: Option<String>,
     pub timed_out: bool,
     /// Last part of stderr, empty or starting with ": ".
     pub stderr: String,
@@ -129,6 +132,8 @@ impl Finished {
     pub(crate) fn describe(&self) -> String {
         if self.timed_out {
             "timed out".to_owned()
+        } else if let Some(error) = &self.wait_error {
+            error.clone()
         } else {
             match self.status {
                 Some(status) => status.to_string(),
@@ -165,6 +170,8 @@ impl Supervised {
             deadline: Instant::now() + Duration::from_secs(timeout) + DEADLINE_GRACE,
             exited_at: None,
             status: None,
+            wait_error: None,
+            scanned: 0,
             stdout_open: true,
             stderr_open,
             pending: Vec::new(),
@@ -182,11 +189,25 @@ impl Supervised {
     /// worker exited and stopped writing, or the deadline passed.
     pub(crate) fn next_line(&mut self) -> Result<Option<String>, Box<dyn Error>> {
         loop {
-            if let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
+            if let Some(error) = &self.wait_error {
+                return Err(error.clone().into());
+            }
+            if self.exited_at.is_none() && Instant::now() >= self.deadline {
+                self.timed_out = true;
+                self.stop();
+                return Ok(None);
+            }
+            if let Some(end) = self.pending[self.scanned..]
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|i| i + self.scanned)
+            {
+                self.scanned = 0;
                 let mut line: Vec<u8> = self.pending.drain(..=end).collect();
                 line.pop();
                 return Ok(Some(String::from_utf8(line)?));
             }
+            self.scanned = self.pending.len();
             if self.pending.len() > MAX_LINE_BYTES {
                 return Err("worker output line exceeds the memory limit".into());
             }
@@ -205,7 +226,7 @@ impl Supervised {
     /// Ends the run: waits for the worker to exit (within the deadline), stops the
     /// whole group and reports how it ended.
     pub(crate) fn finish(mut self) -> Finished {
-        while self.status.is_none() {
+        while self.exited_at.is_none() {
             self.wait_event(false);
         }
         let drain_until = Instant::now() + DRAIN_AFTER_EXIT;
@@ -225,6 +246,7 @@ impl Supervised {
         };
         Finished {
             status: self.status,
+            wait_error: self.wait_error.clone(),
             timed_out: self.timed_out,
             stderr,
         }
@@ -233,6 +255,11 @@ impl Supervised {
     /// Waits for one event or for the relevant limit. With `for_output`, a worker that
     /// already exited gets only a short drain window before stdout counts as over.
     fn wait_event(&mut self, for_output: bool) {
+        if self.exited_at.is_none() && Instant::now() >= self.deadline {
+            self.timed_out = true;
+            self.stop();
+            return;
+        }
         let limit = match self.exited_at {
             Some(at) if for_output => at + DRAIN_AFTER_EXIT,
             Some(_) => Instant::now(),
@@ -253,7 +280,7 @@ impl Supervised {
             Err(RecvTimeoutError::Disconnected) => {
                 self.stdout_open = false;
                 self.stderr_open = false;
-                if self.status.is_none() {
+                if self.exited_at.is_none() {
                     self.stop();
                 }
             }
@@ -270,7 +297,12 @@ impl Supervised {
                 self.stderr.drain(..excess);
             }
             Event::StderrEnd => self.stderr_open = false,
-            Event::Exited => self.reap(),
+            Event::Exited(Ok(())) => self.reap(),
+            Event::Exited(Err(error)) => {
+                self.wait_error = Some(error);
+                self.exited_at = Some(Instant::now());
+                self.stdout_open = false;
+            }
         }
     }
 
@@ -278,7 +310,14 @@ impl Supervised {
     /// reserved, so killing the group cannot hit an unrelated process.
     fn reap(&mut self) {
         kill_group_of(&self.child);
-        self.status = self.child.wait().ok();
+        self.record_wait();
+    }
+
+    fn record_wait(&mut self) {
+        match self.child.wait() {
+            Ok(status) => self.status = Some(status),
+            Err(error) => self.wait_error = Some(format!("worker wait failed: {error}")),
+        }
         self.exited_at = Some(Instant::now());
     }
 
@@ -287,15 +326,18 @@ impl Supervised {
         kill_group_of(&self.child);
         let _ = self.child.kill();
         let limit = Instant::now() + DEADLINE_GRACE;
-        while self.status.is_none() {
+        while self.exited_at.is_none() {
+            if Instant::now() >= limit {
+                self.record_wait();
+                break;
+            }
             match self
                 .events
                 .recv_timeout(limit.saturating_duration_since(Instant::now()))
             {
                 Ok(event) => self.apply(event),
                 Err(_) => {
-                    self.status = self.child.wait().ok();
-                    self.exited_at = Some(Instant::now());
+                    self.record_wait();
                 }
             }
         }
@@ -310,7 +352,7 @@ impl Supervised {
 ))]
 impl Drop for Supervised {
     fn drop(&mut self) {
-        if self.status.is_none() {
+        if self.exited_at.is_none() {
             self.stop();
         }
     }
@@ -364,13 +406,16 @@ fn watch_exit(pid: u32, sender: Sender<Event>) {
                     libc::WEXITED | libc::WNOWAIT,
                 )
             };
-            if result == 0
-                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-            {
+            if result == 0 {
+                let _ = sender.send(Event::Exited(Ok(())));
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                let _ = sender.send(Event::Exited(Err(format!("worker waitid failed: {error}"))));
                 break;
             }
         }
-        let _ = sender.send(Event::Exited);
     });
     #[cfg(not(unix))]
     let _ = (pid, sender);
@@ -437,5 +482,45 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             }
             return Err("worker timed out or parent stopped".into());
         }
+    }
+}
+
+#[cfg(all(test, unix, feature = "worker-claude"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_failure_is_terminal_and_names_the_error() {
+        let child = Command::new("true").spawn().unwrap();
+        let mut status = 0;
+        // SAFETY: this test owns the child and provides valid status storage.
+        assert_eq!(
+            unsafe { libc::waitpid(child.id() as i32, &mut status, 0) },
+            child.id() as i32
+        );
+        let (_sender, events) = mpsc::channel();
+        let mut worker = Supervised {
+            child,
+            events,
+            deadline: Instant::now() + Duration::from_secs(1),
+            exited_at: None,
+            status: None,
+            wait_error: None,
+            scanned: 0,
+            stdout_open: true,
+            stderr_open: false,
+            pending: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+        };
+        worker.record_wait();
+        assert!(worker.exited_at.is_some());
+        assert!(
+            worker
+                .next_line()
+                .unwrap_err()
+                .to_string()
+                .contains("worker wait failed")
+        );
     }
 }
