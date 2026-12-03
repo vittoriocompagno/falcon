@@ -300,10 +300,20 @@ fn serve(mut stream: TcpStream, hooks: &[Hook], database: &Path) -> std::io::Res
             break;
         };
         stream.set_read_timeout(Some(left))?;
-        if stream.read(&mut byte)? == 0 {
-            break;
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => buf.push(byte[0]),
+            // A client that sends nothing in time is a normal, uninteresting 400.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error),
         }
-        buf.push(byte[0]);
     }
     let body_length = std::str::from_utf8(&buf).ok().and_then(|headers| {
         let fields: Vec<_> = headers
@@ -391,9 +401,21 @@ fn serve(mut stream: TcpStream, hooks: &[Hook], database: &Path) -> std::io::Res
     } else {
         "400 Bad Request"
     };
-    write!(
+    let answered = write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    )?;
-    stream.flush()
+    )
+    .and_then(|_| stream.flush());
+    // A client that hung up before reading the answer is not an error worth a line.
+    match answered {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
 }

@@ -46,6 +46,7 @@ struct Config {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Telegram {
     allowed_users: Vec<u64>,
     topics: Vec<Topic>,
@@ -60,6 +61,7 @@ fn default_parallel_turns() -> usize {
 
 /// A route: a chat, and a forum topic in it unless `thread_id` is absent.
 #[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 struct Topic {
     chat_id: i64,
     thread_id: Option<i32>,

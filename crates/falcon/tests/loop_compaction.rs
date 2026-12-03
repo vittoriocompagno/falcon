@@ -639,3 +639,71 @@ fn failed_compaction_backs_off_and_other_agents_still_compact() {
     let _ = falcon(root, &["compact"]);
     assert_eq!(summaries(&requests).len(), 2, "retried during backoff");
 }
+
+/// M10-1: with a custom `api_key_env`, the default variable name must not stay
+/// visible to the command-line workers either.
+#[cfg(all(unix, feature = "worker-claude"))]
+#[test]
+fn default_loop_key_name_is_removed_even_with_a_custom_api_key_env() {
+    let (address, requests) = fake_provider(|_| (200, completion("ok", 10)));
+    let root = tempdir().unwrap();
+    let root = root.path();
+    fs::write(root.join("falcon.toml"), format!("database='falcon.db'\nagents_dir='agents'\n[loop_worker]\nendpoint='http://{address}/v1/chat/completions'\nmodel='cheap'\napi_key_env='FALCON_TEST_LOOP_KEY'\n")).unwrap();
+    fake_claude(root);
+    write_agent(root, "c", "worker='claude'\nmodel='m'\n", "Reply briefly.");
+    write_agent(root, "l", "worker='loop'\nmodel='cheap'\n", "Be helpful");
+    let run = |agent: &str| {
+        ok(Command::new(env!("CARGO_BIN_EXE_falcon"))
+            .current_dir(root)
+            .env("FALCON_TEST_LOOP_KEY", "not-a-real-key-123")
+            .env("FALCON_LOOP_API_KEY", "not-a-real-key-456")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    root.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .args(["run", "--agent", agent, "hello"])
+            .output()
+            .unwrap())
+    };
+    run("c");
+    let environment = fs::read_to_string(root.join("environment.txt")).unwrap();
+    assert!(
+        !environment.contains("FALCON_TEST_LOOP_KEY"),
+        "{environment}"
+    );
+    assert!(
+        !environment.contains("FALCON_LOOP_API_KEY"),
+        "{environment}"
+    );
+    assert!(!environment.contains("not-a-real-key-456"), "{environment}");
+    // The loop worker still authenticates with the key of its own variable.
+    run("l");
+    let headers = requests.lock().unwrap()[0].0.to_ascii_lowercase();
+    assert!(headers.contains("authorization: bearer not-a-real-key-123"));
+}
+
+/// M10-4: a redirect from the provider is reported as a redirect, not as a
+/// parsing failure on an empty body.
+#[test]
+fn loop_provider_redirect_is_reported_as_a_redirect() {
+    let (address, _) = fake_provider(|_| (302, String::new()));
+    let root = tempdir().unwrap();
+    let root = root.path();
+    fs::write(root.join("falcon.toml"), format!("database='falcon.db'\nagents_dir='agents'\n[loop_worker]\nendpoint='http://{address}/v1/chat/completions'\nmodel='cheap'\n")).unwrap();
+    write_agent(root, "l", "worker='loop'\nmodel='cheap'\n", "Be helpful");
+    let output = falcon(root, &["run", "--agent", "l", "hello"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("redirect"), "{stderr}");
+    assert!(stderr.contains("302"), "{stderr}");
+    assert!(!stderr.contains("EOF while parsing"), "{stderr}");
+    let db = Connection::open(root.join("falcon.db")).unwrap();
+    let state: String = db
+        .query_row("SELECT status FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "failed");
+}

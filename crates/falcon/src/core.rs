@@ -157,9 +157,14 @@ pub(crate) fn validate_agent(root: &Path, name: &str) -> Result<()> {
     agent.validate()?;
     validate_mcp(&agent, config.mcp)?;
     // Workers read the instructions at run time; check them now so the task cannot fail later.
-    fs::read_to_string(dir.join("AGENTS.md"))
-        .map_err(|e| format!("cannot read {}: {e}", dir.join("AGENTS.md").display()))?;
+    read_instructions(&dir)?;
     Ok(())
+}
+
+/// The agent's instructions; a missing file is reported with its path.
+fn read_instructions(agent_dir: &Path) -> Result<String> {
+    let path = agent_dir.join("AGENTS.md");
+    fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()).into())
 }
 
 pub(crate) fn invalid_agents(root: &Path) -> Result<Vec<(String, String)>> {
@@ -218,7 +223,7 @@ pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Chain {
         }
         let config = load_config(root)?;
         let dir = root.join(&config.agents_dir).join(agent_name);
-        let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
+        let instructions = read_instructions(&dir)?;
         let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
         agent.validate()?;
         let mcp = McpServer::configured(&config, root, agent_name)?;
@@ -502,7 +507,7 @@ pub(crate) fn run_observed(
     single_component(agent_name)?;
     let config = load_config(root)?;
     let agent_dir = root.join(&config.agents_dir).join(agent_name);
-    let instructions = fs::read_to_string(agent_dir.join("AGENTS.md"))?;
+    let instructions = read_instructions(&agent_dir)?;
     let agent: Agent = toml::from_str(&fs::read_to_string(agent_dir.join("agent.toml"))?)?;
     agent.validate()?;
     let mcp = McpServer::configured(&config, root, agent_name)?;
