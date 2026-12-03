@@ -120,6 +120,7 @@ pub(crate) fn run(
             error: Some(failure.message),
             usage: usage.map(ledger_usage).unwrap_or_default(),
             quota_exhausted: true,
+            overage: false,
         }),
         Ok(failure) => {
             let error = failure.map(|failure| failure.message);
@@ -138,6 +139,7 @@ pub(crate) fn run(
                 error,
                 usage: ledger_usage(totals),
                 quota_exhausted: false,
+                overage: false,
             })
         }
         // Tokens already reported were paid for: keep them even when the turn breaks.
@@ -148,6 +150,7 @@ pub(crate) fn run(
                 error: Some(error.to_string()),
                 usage: ledger_usage(totals),
                 quota_exhausted: false,
+                overage: false,
             }),
             None => Err(error),
         },

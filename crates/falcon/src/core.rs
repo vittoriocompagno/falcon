@@ -46,6 +46,19 @@ struct Agent {
 }
 
 impl Agent {
+    fn validate(&self) -> Result<()> {
+        for spec in self.chain() {
+            let available = (spec.worker == "fake" && cfg!(feature = "worker-fake"))
+                || (spec.worker == "claude" && cfg!(feature = "worker-claude"))
+                || (spec.worker == "codex" && cfg!(feature = "worker-codex"))
+                || (spec.worker == "agy" && cfg!(feature = "worker-agy"));
+            if !available {
+                return Err(format!("worker unavailable: {}", spec.worker).into());
+            }
+        }
+        Ok(())
+    }
+
     fn chain(&self) -> impl Iterator<Item = &WorkerSpec> {
         std::iter::once(&self.primary).chain(&self.failover)
     }
@@ -104,6 +117,26 @@ pub(crate) fn single_component(agent_name: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_agents(root: &Path) -> Result<()> {
+    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    if config.mcp && !cfg!(feature = "mcp") {
+        return Err("mcp = true requires a Falcon built with the mcp feature".into());
+    }
+    let agents_dir = root.join(&config.agents_dir);
+    if !agents_dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(agents_dir)? {
+        let path = entry?.path().join("agent.toml");
+        if path.is_file() {
+            let agent: Agent = toml::from_str(&fs::read_to_string(path)?)?;
+            agent.validate()?;
+            validate_mcp(&agent, config.mcp)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Chain {
     let loaded: Result<(PathBuf, String, Agent, u64, Option<McpServer>)> = (|| {
         let mut parts = Path::new(agent_name).components();
@@ -114,6 +147,7 @@ pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Chain {
         let dir = root.join(&config.agents_dir).join(agent_name);
         let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
         let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
+        agent.validate()?;
         let mcp = McpServer::configured(&config, root, agent_name)?;
         validate_mcp(&agent, mcp.is_some())?;
         Ok((dir, instructions, agent, config.worker_timeout_seconds, mcp))
@@ -215,6 +249,7 @@ pub(crate) struct Response {
     /// The worker refused the turn because the subscription quota or rate limit is
     /// exhausted; the task may move to the next worker in `agent.toml`.
     pub quota_exhausted: bool,
+    pub overage: bool,
 }
 
 pub(crate) struct Usage {
@@ -237,12 +272,12 @@ pub(crate) fn save_response(
 ) -> rusqlite::Result<()> {
     let response = &result.response;
     tx.execute(
-        "INSERT INTO turns (task_id, prompt, response, superseded, worker, model, quota_exhausted, mcp_enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![task_id, prompt, response.text, superseded, result.worker, response.model.as_deref().unwrap_or(&result.model), response.quota_exhausted, result.mcp_enabled],
+        "INSERT INTO turns (task_id, prompt, response, superseded, worker, model, quota_exhausted, mcp_enabled, overage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![task_id, prompt, response.text, superseded, result.worker, response.model.as_deref().unwrap_or(&result.model), response.quota_exhausted, result.mcp_enabled, response.overage],
     )?;
     let turn_id = tx.last_insert_rowid();
     for usage in &response.usage {
-        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported, input_interpreted, mcp_enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)", params![task_id, turn_id, agent_name, result.worker, response.model.as_deref().unwrap_or(&result.model), usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported, usage.input_interpreted, result.mcp_enabled])?;
+        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported, input_interpreted, mcp_enabled, overage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", params![task_id, turn_id, agent_name, result.worker, response.model.as_deref().unwrap_or(&result.model), usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported, usage.input_interpreted, result.mcp_enabled, response.overage])?;
     }
     let status = if response.error.is_some() {
         "failed"
@@ -324,11 +359,26 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
             [],
         )?;
     }
+    let has_overage = {
+        let mut stmt = tx.prepare("PRAGMA table_info(ledger)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        names
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|name| name == "overage")
+    };
+    if !has_overage {
+        tx.execute(
+            "ALTER TABLE ledger ADD COLUMN overage INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     for (name, definition) in [
         ("worker", "TEXT"),
         ("model", "TEXT"),
         ("quota_exhausted", "INTEGER NOT NULL DEFAULT 0"),
         ("mcp_enabled", "INTEGER"),
+        ("overage", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let exists = {
             let mut stmt = tx.prepare("PRAGMA table_info(turns)")?;
@@ -363,6 +413,7 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
     let agent_dir = root.join(&config.agents_dir).join(agent_name);
     let instructions = fs::read_to_string(agent_dir.join("AGENTS.md"))?;
     let agent: Agent = toml::from_str(&fs::read_to_string(agent_dir.join("agent.toml"))?)?;
+    agent.validate()?;
     let mcp = McpServer::configured(&config, root, agent_name)?;
     validate_mcp(&agent, mcp.is_some())?;
     let (mut db, _) = database(root)?;

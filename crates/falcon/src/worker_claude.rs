@@ -86,28 +86,63 @@ pub(crate) fn run(
     });
     let mut result = None;
     let mut limit_reached = false;
-    while let Some(line) = worker.next_line()? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let event: serde_json::Value = serde_json::from_str(&line)?;
-        limit_reached |= is_limit_event(&event);
-        if event.get("type").and_then(|v| v.as_str()) == Some("result") {
-            if result.is_some() {
-                return Err("Claude emitted multiple result events".into());
+    let mut overage = false;
+    let read_result: Result<(), Box<dyn Error>> = (|| {
+        while let Some(line) = worker.next_line()? {
+            if line.trim().is_empty() {
+                continue;
             }
-            result = Some(serde_json::from_value::<ResultEvent>(event)?);
+            let event: serde_json::Value = serde_json::from_str(&line)?;
+            limit_reached |= is_limit_event(&event);
+            if !overage
+                && (event["rate_limit_info"]["isUsingOverage"] == true
+                    || event["isUsingOverage"] == true)
+            {
+                overage = true;
+                eprintln!("falcon: warning: Claude reports paid overage usage");
+            }
+            if event.get("type").and_then(|v| v.as_str()) == Some("result") {
+                if result.is_some() {
+                    return Err("Claude emitted multiple result events".into());
+                }
+                result = Some(serde_json::from_value::<ResultEvent>(event)?);
+            }
         }
-    }
+        Ok(())
+    })();
+    let read_result = match read_result {
+        Err(error) if !overage => return Err(error),
+        result => result,
+    };
     let output = worker.finish();
     let stderr = &output.stderr;
+    if result.is_none() && (limit_reached || overage) {
+        return Ok(Response {
+            text: String::new(),
+            model: None,
+            usage: Vec::new(),
+            error: Some(format!(
+                "Claude ended without result ({}){stderr}{}",
+                output.describe(),
+                read_result
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("; {error}"))
+                    .unwrap_or_default()
+            )),
+            quota_exhausted: limit_reached,
+            overage,
+        });
+    }
     let result = result.ok_or_else(|| {
         io::Error::other(format!(
             "Claude result event missing ({}){stderr}",
             output.describe()
         ))
     })?;
-    let error = if result.is_error || !output.success() {
+    let error = if let Err(error) = read_result {
+        Some(format!("Claude output failed: {error}"))
+    } else if result.is_error || !output.success() {
         Some(format!(
             "Claude returned an error result ({}){stderr}",
             output.describe()
@@ -136,6 +171,7 @@ pub(crate) fn run(
         text: result.result,
         model: None,
         quota_exhausted: limit_reached && error.is_some(),
+        overage,
         error,
         usage: vec![LedgerUsage {
             input,

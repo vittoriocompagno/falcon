@@ -123,6 +123,7 @@ pub(crate) fn run(
             usage: Vec::new(),
             error: Some(error.unwrap_or_else(|| "agy quota exhausted".into())),
             quota_exhausted,
+            overage: false,
         });
     }
     if steps.is_empty() {
@@ -136,6 +137,7 @@ pub(crate) fn run(
         usage: ledger_usage(model, steps.into_values().collect()),
         error,
         quota_exhausted,
+        overage: false,
     })
 }
 
