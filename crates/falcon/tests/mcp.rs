@@ -332,8 +332,9 @@ fn long_output_is_saved_to_a_file_with_excerpt_and_path() {
 
 #[test]
 fn output_cap_is_configurable() {
-    let (root, skills) = root_with_skills("mcp_output_cap_tokens = 100\n");
-    skill(skills.path(), "mid", "Mid.", &"x".repeat(1_000));
+    let (root, skills) = root_with_skills("mcp_output_cap_tokens = 1000\n");
+    // 5,000 bytes: over a 1,000-token cap, well under the 8,000-token default.
+    skill(skills.path(), "mid", "Mid.", &"x".repeat(5_000));
     let mut server = Server::start(root.path());
 
     let reply = text(&server.call("skill_load", json!({"name":"mid"})));
@@ -636,4 +637,97 @@ fn output_read_errors_name_output_directory() {
         reply.contains("output") && !reply.contains("skills folder"),
         "{reply}"
     );
+}
+
+#[test]
+fn output_cap_below_minimum_is_rejected_by_the_server() {
+    let (root, _skills) = root_with_skills("mcp_output_cap_tokens = 1\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .args(["__mcp", "--root"])
+        .arg(root.path())
+        .args(["--agent", "tester"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "tiny cap accepted");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("mcp_output_cap_tokens must be at least 1000"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn output_cap_below_minimum_is_rejected_by_enqueue() {
+    let (root, _skills) = root_with_skills("mcp = true\nmcp_output_cap_tokens = 999\n");
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        "worker='fake'\nmodel='fake'\nmcp=false\nresponse_file='response.toml'\n",
+    )
+    .unwrap();
+    let enqueue = |root: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_falcon"))
+            .current_dir(root)
+            .args(["enqueue", "--agent", "tester", "hi"])
+            .output()
+            .unwrap()
+    };
+    let out = enqueue(root.path());
+    assert!(!out.status.success(), "tiny cap accepted");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("mcp_output_cap_tokens must be at least 1000"),
+        "{stderr}"
+    );
+    let config = fs::read_to_string(root.path().join("falcon.toml")).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        config.replace("= 999", "= 1000"),
+    )
+    .unwrap();
+    let out = enqueue(root.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn output_read_is_usable_at_the_minimum_cap() {
+    let (root, skills) = root_with_skills("mcp_output_cap_tokens = 1000\n");
+    let body = format!("{}END-OF-OUTPUT", "\u{0001}é".repeat(5_000));
+    skill(skills.path(), "long", "Long.", &body);
+    let mut server = Server::start(root.path());
+    let output = text(&server.call("skill_load", json!({"name":"long"})));
+    let id = Path::new(
+        output
+            .split("Full output saved to: ")
+            .nth(1)
+            .unwrap()
+            .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_str()
+    .unwrap()
+    .to_owned();
+    server.call("tools_open", json!({"name":"output_read"}));
+    server.receive();
+    let mut offset = 0;
+    let mut read = String::new();
+    loop {
+        let reply = server.call("output_read", json!({"id":id,"offset":offset}));
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let chunk: Value = serde_json::from_str(&text(&reply)).unwrap();
+        read.push_str(chunk["content"].as_str().unwrap());
+        offset = chunk["next_offset"].as_u64().unwrap();
+        if chunk["eof"] == true {
+            break;
+        }
+    }
+    assert!(read.ends_with("END-OF-OUTPUT"));
 }

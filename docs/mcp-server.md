@@ -5,10 +5,12 @@ Build with `--features mcp` (plus the worker features you use). In `falcon.toml`
 ```toml
 mcp = true                    # start Falcon's MCP server in every Claude and Codex session
 skills_dir = "~/skills"       # shared skills folder; `~` is the home folder, relative paths start at the Falcon root
-mcp_output_cap_tokens = 8000  # optional, default 8000
+mcp_output_cap_tokens = 8000  # optional, default 8000, minimum 1000
 ```
 
 `mcp` defaults to `false`, which keeps the previous behaviour: no MCP server at all. `mcp = true` in a binary built without the `mcp` feature fails the run with an explicit error.
+
+`mcp_output_cap_tokens` must be at least 1000 (4,000 bytes). Below that the `skill_load` excerpt and the `output_read` chunks no longer fit under the cap and saved outputs cannot be read, so a smaller value is rejected when the configuration is loaded: `falcon enqueue`, `run`, `status`, `daemon` and the server itself exit with `mcp_output_cap_tokens must be at least 1000 (got N)`.
 
 ## What the session sees
 

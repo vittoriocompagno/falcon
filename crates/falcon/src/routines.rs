@@ -7,13 +7,22 @@ use std::{
     io::{Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_HEADERS: usize = 8192;
+/// Shortest accepted webhook token, in characters.
+const MIN_TOKEN_CHARS: usize = 32;
+/// Webhook connections served at once; each has its own thread and a 2 s deadline.
+const MAX_CONNECTIONS: usize = 64;
+/// How long a daemon notice stays in `falcon status` without a refresh.
+const NOTICE_SECONDS: i64 = 3;
 
 #[derive(Deserialize)]
 struct Config {
@@ -56,7 +65,12 @@ pub(crate) fn start(root: &Path, database: &Path) -> Result<()> {
                 "routine names must be unique and contain only letters, digits, _ or -".into(),
             );
         }
-        crate::core::single_component(&routine.agent)?;
+        crate::core::validate_agent(root, &routine.agent).map_err(|error| {
+            format!(
+                "routine {}: agent {} invalid: {error}",
+                routine.name, routine.agent
+            )
+        })?;
         if routine.prompt.is_empty() {
             return Err("routine prompt must not be empty".into());
         }
@@ -81,6 +95,12 @@ pub(crate) fn start(root: &Path, database: &Path) -> Result<()> {
             if token.is_empty() || token.contains(['\r', '\n']) {
                 return Err(format!("webhook token environment variable {var} is invalid").into());
             }
+            if token.chars().count() < MIN_TOKEN_CHARS {
+                return Err(format!(
+                    "webhook token in {var} must be at least {MIN_TOKEN_CHARS} characters"
+                )
+                .into());
+            }
             hooks.push(Hook {
                 routine: routine.clone(),
                 token: token.into_bytes(),
@@ -104,7 +124,17 @@ pub(crate) fn start(root: &Path, database: &Path) -> Result<()> {
         {
             return Err("webhook_listen must use a loopback address".into());
         }
-        Some(TcpListener::bind(address)?)
+        match TcpListener::bind(address) {
+            Ok(listener) => Some(listener),
+            // Another daemon on this root usually holds the port; this one still works the queue.
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                let notice = format!("webhook not listening: {address} already in use");
+                eprintln!("falcon: {notice}; continuing without webhooks");
+                publish_notice(database, notice)?;
+                None
+            }
+            Err(error) => return Err(error.into()),
+        }
     };
     // SAFETY: daemon startup is still single-threaded; no worker can observe these variables.
     for hook in &hooks {
@@ -118,6 +148,16 @@ pub(crate) fn start(root: &Path, database: &Path) -> Result<()> {
         let conn = Connection::open(database)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS routine_runs (name TEXT NOT NULL, scheduled_at INTEGER NOT NULL, PRIMARY KEY(name, scheduled_at));")?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        for routine in scheduled.iter().filter(|r| r.daily_utc.is_some()) {
+            // First start of a daily routine: today's passed time counts as done, not as missed.
+            if let Some(slot) = slot(routine, now) {
+                conn.execute(
+                    "INSERT INTO routine_runs(name,scheduled_at) SELECT ?1,?2 WHERE NOT EXISTS (SELECT 1 FROM routine_runs WHERE name=?1)",
+                    params![routine.name, slot],
+                )?;
+            }
+        }
         let database = database.to_path_buf();
         thread::spawn(move || {
             let mut last_seen = HashMap::new();
@@ -146,19 +186,51 @@ pub(crate) fn start(root: &Path, database: &Path) -> Result<()> {
     if let Some(listener) = listener {
         let hooks = Arc::new(hooks);
         let database = database.to_path_buf();
+        let active = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
             for connection in listener.incoming() {
                 match connection {
-                    Ok(stream) => {
-                        if let Err(error) = serve(stream, &hooks, &database) {
-                            eprintln!("webhook request: {error}");
+                    Ok(mut stream) => {
+                        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
                         }
+                        let (hooks, database, active) =
+                            (hooks.clone(), database.clone(), active.clone());
+                        thread::spawn(move || {
+                            if let Err(error) = serve(stream, &hooks, &database) {
+                                eprintln!("webhook request: {error}");
+                            }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                        });
                     }
                     Err(error) => eprintln!("webhook listener: {error}"),
                 }
             }
         });
     }
+    Ok(())
+}
+/// Shows `notice` as `daemon <pid>: <notice>` in `falcon status` while this daemon runs.
+fn publish_notice(database: &Path, notice: String) -> Result<()> {
+    let refresh = move |conn: &Connection| {
+        conn.execute(
+            "INSERT OR REPLACE INTO daemon_notices(pid,notice,until) VALUES (?1,?2,unixepoch()+?3)",
+            params![std::process::id(), notice, NOTICE_SECONDS],
+        )
+    };
+    let conn = connect(database)?;
+    refresh(&conn)?;
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            if let Err(error) = refresh(&conn) {
+                eprintln!("daemon notice: {error}");
+            }
+        }
+    });
     Ok(())
 }
 fn parse_daily(value: &str) -> Result<u64> {
@@ -219,10 +291,15 @@ fn serve(mut stream: TcpStream, hooks: &[Hook], database: &Path) -> std::io::Res
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     let deadline = Instant::now() + Duration::from_secs(2);
+    // Each read waits at most until the deadline, so a connection lasts about 2 s at most.
     while buf.len() < MAX_HEADERS && !buf.ends_with(b"\r\n\r\n") {
-        if Instant::now() >= deadline {
+        let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
             break;
-        }
+        };
+        stream.set_read_timeout(Some(left))?;
         if stream.read(&mut byte)? == 0 {
             break;
         }
@@ -257,7 +334,11 @@ fn serve(mut stream: TcpStream, hooks: &[Hook], database: &Path) -> std::io::Res
     let mut body_valid = false;
     if let Some(mut remaining) = body_length {
         let mut chunk = [0u8; 4096];
-        while remaining > 0 && Instant::now() < deadline {
+        while let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| remaining > 0 && !d.is_zero())
+        {
+            stream.set_read_timeout(Some(left))?;
             let size = remaining.min(chunk.len());
             match stream.read(&mut chunk[..size]) {
                 Ok(0) | Err(_) => break,

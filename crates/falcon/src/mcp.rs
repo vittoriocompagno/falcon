@@ -112,6 +112,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     crate::core::single_component(agent)?;
     let root = root.canonicalize()?;
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    crate::core::check_output_cap(config.mcp_output_cap_tokens)?;
     let output_root = root.join(OUTPUT_DIR);
     let agent_dir: String = agent
         .as_bytes()

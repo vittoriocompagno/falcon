@@ -18,9 +18,31 @@ struct Config {
     /// Starts Falcon's MCP server in every worker session (`mcp` feature).
     #[serde(default)]
     mcp: bool,
+    /// Checked here so every command refuses a cap the MCP server would refuse.
+    mcp_output_cap_tokens: Option<usize>,
 }
 fn default_timeout() -> u64 {
     120
+}
+
+/// Smallest `mcp_output_cap_tokens`: below it the `skill_load` excerpt and the
+/// `output_read` chunks no longer fit, and saved outputs become unreadable.
+pub(crate) const MIN_MCP_OUTPUT_CAP_TOKENS: usize = 1_000;
+
+pub(crate) fn check_output_cap(tokens: Option<usize>) -> Result<()> {
+    match tokens {
+        Some(tokens) if tokens < MIN_MCP_OUTPUT_CAP_TOKENS => Err(format!(
+            "mcp_output_cap_tokens must be at least {MIN_MCP_OUTPUT_CAP_TOKENS} (got {tokens})"
+        )
+        .into()),
+        _ => Ok(()),
+    }
+}
+
+fn load_config(root: &Path) -> Result<Config> {
+    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    check_output_cap(config.mcp_output_cap_tokens)?;
+    Ok(config)
 }
 
 /// One subscription an agent can run on: which CLI and model.
@@ -119,19 +141,22 @@ pub(crate) fn single_component(agent_name: &str) -> Result<()> {
 
 pub(crate) fn validate_agent(root: &Path, name: &str) -> Result<()> {
     single_component(name)?;
-    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    let config = load_config(root)?;
     if config.mcp && !cfg!(feature = "mcp") {
         return Err("mcp = true requires a Falcon built with the mcp feature".into());
     }
-    let path = root.join(&config.agents_dir).join(name).join("agent.toml");
-    let agent: Agent = toml::from_str(&fs::read_to_string(path)?)?;
+    let dir = root.join(&config.agents_dir).join(name);
+    let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
     agent.validate()?;
     validate_mcp(&agent, config.mcp)?;
+    // Workers read the instructions at run time; check them now so the task cannot fail later.
+    fs::read_to_string(dir.join("AGENTS.md"))
+        .map_err(|e| format!("cannot read {}: {e}", dir.join("AGENTS.md").display()))?;
     Ok(())
 }
 
 pub(crate) fn invalid_agents(root: &Path) -> Result<Vec<(String, String)>> {
-    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    let config = load_config(root)?;
     if config.mcp && !cfg!(feature = "mcp") {
         return Err("mcp = true requires a Falcon built with the mcp feature".into());
     }
@@ -160,7 +185,7 @@ pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Chain {
         if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
             return Err("agent name must be a single path component".into());
         }
-        let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+        let config = load_config(root)?;
         let dir = root.join(&config.agents_dir).join(agent_name);
         let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
         let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
@@ -311,7 +336,7 @@ pub(crate) fn save_response(
 }
 
 pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
-    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    let config = load_config(root)?;
     let path = root.join(config.database);
     let mut db = Connection::open(&path)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -426,7 +451,7 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
 
 pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String> {
     single_component(agent_name)?;
-    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    let config = load_config(root)?;
     let agent_dir = root.join(&config.agents_dir).join(agent_name);
     let instructions = fs::read_to_string(agent_dir.join("AGENTS.md"))?;
     let agent: Agent = toml::from_str(&fs::read_to_string(agent_dir.join("agent.toml"))?)?;
