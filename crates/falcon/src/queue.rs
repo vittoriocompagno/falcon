@@ -48,6 +48,9 @@ fn database(root: &Path) -> Result<(Connection, PathBuf)> {
             tx.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {name} {definition}"))?;
         }
     }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS daemon_notices (pid INTEGER PRIMARY KEY, notice TEXT NOT NULL, until INTEGER NOT NULL)",
+    )?;
     tx.commit()?;
     Ok((db, path))
 }
@@ -108,6 +111,13 @@ pub(crate) fn status(root: &Path) -> Result<String> {
     }
     for (name, error) in crate::core::invalid_agents(root)? {
         writeln!(out, "agent {name} invalid: {error}")?;
+    }
+    let mut notices = db.prepare(
+        "SELECT pid, notice FROM daemon_notices WHERE until >= unixepoch() ORDER BY pid",
+    )?;
+    for notice in notices.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+        let (pid, notice) = notice?;
+        writeln!(out, "daemon {pid}: {notice}")?;
     }
     Ok(out)
 }

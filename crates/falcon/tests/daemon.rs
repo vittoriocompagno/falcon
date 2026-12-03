@@ -514,3 +514,28 @@ fn invalid_agent_does_not_stop_daemon_and_enqueue_rejects_it() {
         "{text}"
     );
 }
+
+#[test]
+fn enqueue_rejects_agent_without_instructions() {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\n",
+    )
+    .unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        "worker='fake'\nmodel='fake'\nresponse_file='response.toml'\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .args(["enqueue", "--agent", "tester", "hi"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "agent without AGENTS.md accepted");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("AGENTS.md"), "{stderr}");
+}
