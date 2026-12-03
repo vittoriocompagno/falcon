@@ -240,6 +240,11 @@ pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str, task_id: i
         let mcp = mcp.map(|server| server.for_task(task_id));
         Ok((dir, instructions, agent, config.worker_timeout_seconds, mcp))
     })();
+    #[cfg(feature = "twig")]
+    let prompt = &match loaded {
+        Ok(_) => crate::twig::with_context(root, prompt),
+        Err(_) => prompt.to_owned(),
+    };
     match loaded {
         Ok((dir, instructions, agent, timeout, mcp)) => run_chain(
             &agent,
@@ -530,12 +535,16 @@ pub(crate) fn run_observed(
     let task_id = db.last_insert_rowid();
     started(task_id);
     let mcp = mcp.map(|server| server.for_task(task_id));
+    #[cfg(feature = "twig")]
+    let worker_prompt = &crate::twig::with_context(root, prompt);
+    #[cfg(not(feature = "twig"))]
+    let worker_prompt = prompt;
     let chain = run_chain(
         &agent,
         root,
         &agent_dir,
         &instructions,
-        prompt,
+        worker_prompt,
         config.worker_timeout_seconds,
         mcp.as_ref(),
     );
