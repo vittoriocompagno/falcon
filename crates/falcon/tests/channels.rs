@@ -649,3 +649,38 @@ fn reserved_names_are_refused_in_channels() {
         "{out:?}"
     );
 }
+
+/// D12-2 for approvals: a channel turn that asks the user posts nothing while
+/// it waits; the answer after the approval's wake-up is posted to the channel.
+#[test]
+fn asking_channel_turn_posts_the_answer_after_the_approval() {
+    let root = root("", TEAM);
+    post(&root, "@capo deploy?");
+    let db = db(&root);
+    db.execute("UPDATE tasks SET status = 'running' WHERE id = 1", [])
+        .unwrap();
+    let (text, error) = Session::start(root.path(), "capo", Some(1))
+        .call("ask_user", json!({"question": "deploy now?"}));
+    assert!(!error, "{text}");
+    let deferred: i64 = db
+        .query_row(
+            "SELECT posted FROM channel_tasks WHERE task_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(deferred, 2, "the asking turn waits for its wake-up");
+    ok(falcon(&root, &["approve", "1"]));
+    let (message, prompt): (i64, String) = db
+        .query_row(
+            "SELECT c.message_id, t.prompt FROM channel_tasks c JOIN tasks t ON t.id = c.task_id WHERE c.task_id = 2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(message, 1);
+    assert!(
+        prompt.contains("Approval 1") && prompt.contains("posted to #team"),
+        "{prompt}"
+    );
+}

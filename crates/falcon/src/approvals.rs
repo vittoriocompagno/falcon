@@ -118,7 +118,13 @@ pub(crate) fn request(
         "INSERT INTO approvals(agent, task_id, kind, question, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![agent, task, kind, question, payload],
     )?;
-    Ok(db.last_insert_rowid())
+    let id = db.last_insert_rowid();
+    // A channel turn that asks answers the channel from the approval's wake-up.
+    #[cfg(feature = "plane")]
+    if let Some(task) = task {
+        crate::channels::defer(&db, task)?;
+    }
+    Ok(id)
 }
 
 /// Pending approvals, oldest first.
@@ -237,6 +243,10 @@ pub(crate) fn decide(
         params![id, wake],
     )?;
     hand_over_delegations(&tx, task, wake)?;
+    #[cfg(feature = "plane")]
+    if let Some(task) = task {
+        crate::channels::hand_over(&tx, task, wake)?;
+    }
     tx.commit()?;
     Ok(format!(
         "approval {id} {}; {agent} is woken by task {wake}",
