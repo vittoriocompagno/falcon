@@ -11,6 +11,8 @@ struct Fixture {
     cache_read: i64,
     cache_write: i64,
     output: i64,
+    #[serde(default)]
+    delay_ms: u64,
 }
 
 pub(crate) fn run(
@@ -19,6 +21,7 @@ pub(crate) fn run(
     _prompt: &str,
 ) -> Result<Response, Box<dyn Error>> {
     let fixture: Fixture = toml::from_str(&fs::read_to_string(path)?)?;
+    std::thread::sleep(std::time::Duration::from_millis(fixture.delay_ms));
     if fixture.input < 0
         || fixture.cache_read < 0
         || fixture.cache_write < 0

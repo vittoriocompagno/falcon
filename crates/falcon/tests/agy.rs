@@ -158,3 +158,86 @@ exit 3
         120
     );
 }
+
+#[test]
+fn daemon_preserves_failed_worker_steps_and_unknown_cache_in_report() {
+    use std::{
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let agent = root.join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.join("falcon.toml"),
+        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    let fake = root.join("fake-agy");
+    fs::write(&fake, r##"#!/bin/sh
+cat <<'EOF'
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","usage":{"input_tokens":120,"output_tokens":8,"cache_read_tokens":20}}}
+{"event":"step_update","step_update":{"step_index":2,"state":"DONE","usage":{"input_tokens":140,"output_tokens":6,"cache_read_tokens":40}}}
+{"event":"result","result":{"status":"ERROR","response":"","error":"quota reached"}}
+EOF
+exit 3
+"##).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        format!(
+            "worker = 'agy'\nmodel = 'fixture'\nbinary = '{}'\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    let exe = env!("CARGO_BIN_EXE_falcon");
+    assert!(
+        Command::new(exe)
+            .current_dir(root)
+            .args(["enqueue", "--agent", "tester", "hello"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut daemon = Command::new(exe)
+        .current_dir(root)
+        .arg("daemon")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let db = Connection::open(root.join("falcon.db")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut status;
+    loop {
+        status = db
+            .query_row("SELECT status FROM tasks", [], |r| r.get::<_, String>(0))
+            .unwrap();
+        if status == "failed" || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    assert_eq!(status, "failed");
+    let values: (i64, i64, i64) = db
+        .query_row(
+            "SELECT count(*),sum(input),sum(cache_write_reported) FROM ledger",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(values, (2, 260, 0));
+    let out = Command::new(exe)
+        .current_dir(root)
+        .arg("tokens")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("turn\t1\t260\t60\tunknown\t14"));
+}

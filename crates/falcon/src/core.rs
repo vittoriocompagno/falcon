@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 use serde::Deserialize;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -25,6 +25,29 @@ struct Agent {
     binary: Option<PathBuf>,
 }
 
+pub(crate) struct WorkerResult {
+    pub worker: String,
+    pub model: String,
+    pub response: Response,
+}
+
+pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Result<WorkerResult> {
+    let mut parts = Path::new(agent_name).components();
+    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+        return Err("agent name must be a single path component".into());
+    }
+    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    let dir = root.join(config.agents_dir).join(agent_name);
+    let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
+    let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
+    let response = invoke(&agent, root, &dir, &instructions, prompt)?;
+    Ok(WorkerResult {
+        worker: agent.worker,
+        model: agent.model,
+        response,
+    })
+}
+
 pub(crate) struct Response {
     pub text: String,
     pub model: Option<String>,
@@ -40,19 +63,43 @@ pub(crate) struct Usage {
     pub cache_write_reported: bool,
 }
 
-pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String> {
-    let mut parts = Path::new(agent_name).components();
-    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
-        return Err("agent name must be a single path component".into());
+pub(crate) fn save_response(
+    tx: &Transaction<'_>,
+    task_id: i64,
+    prompt: &str,
+    agent_name: &str,
+    result: &WorkerResult,
+) -> rusqlite::Result<()> {
+    let response = &result.response;
+    tx.execute(
+        "INSERT INTO turns (task_id, prompt, response) VALUES (?1, ?2, ?3)",
+        params![task_id, prompt, response.text],
+    )?;
+    let turn_id = tx.last_insert_rowid();
+    for usage in &response.usage {
+        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", params![task_id, turn_id, agent_name, result.worker, response.model.as_deref().unwrap_or(&result.model), usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported])?;
     }
+    let status = if response.error.is_some() {
+        "failed"
+    } else {
+        "completed"
+    };
+    tx.execute(
+        "UPDATE tasks SET status = ?1 WHERE id = ?2",
+        params![status, task_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
-    let agent_dir = root.join(config.agents_dir).join(agent_name);
-    let instructions = fs::read_to_string(agent_dir.join("AGENTS.md"))?;
-    let agent: Agent = toml::from_str(&fs::read_to_string(agent_dir.join("agent.toml"))?)?;
-    let mut db = Connection::open(root.join(config.database))?;
-    db.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS tasks (
+    let path = root.join(config.database);
+    let mut db = Connection::open(&path)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.execute_batch("PRAGMA foreign_keys = ON;")?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tasks (
            id INTEGER PRIMARY KEY, agent TEXT NOT NULL, prompt TEXT NOT NULL,
            status TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
          );
@@ -69,7 +116,7 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
          );"
     )?;
     let has_known_flag = {
-        let mut stmt = db.prepare("PRAGMA table_info(ledger)")?;
+        let mut stmt = tx.prepare("PRAGMA table_info(ledger)")?;
         let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
         names
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -77,18 +124,36 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
             .any(|name| name == "cache_write_reported")
     };
     if !has_known_flag {
-        db.execute(
+        tx.execute(
             "ALTER TABLE ledger ADD COLUMN cache_write_reported INTEGER NOT NULL DEFAULT 1",
             [],
         )?;
     }
+    tx.commit()?;
+    Ok((db, path))
+}
+
+pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String> {
+    let mut parts = Path::new(agent_name).components();
+    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+        return Err("agent name must be a single path component".into());
+    }
+    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    let agent_dir = root.join(config.agents_dir).join(agent_name);
+    let instructions = fs::read_to_string(agent_dir.join("AGENTS.md"))?;
+    let agent: Agent = toml::from_str(&fs::read_to_string(agent_dir.join("agent.toml"))?)?;
+    let (mut db, _) = database(root)?;
     db.execute(
         "INSERT INTO tasks (agent, prompt, status) VALUES (?1, ?2, 'running')",
         params![agent_name, prompt],
     )?;
     let task_id = db.last_insert_rowid();
-    let response = match invoke(&agent, root, &agent_dir, &instructions, prompt) {
-        Ok(response) => response,
+    let result = match invoke(&agent, root, &agent_dir, &instructions, prompt) {
+        Ok(response) => WorkerResult {
+            worker: agent.worker,
+            model: agent.model,
+            response,
+        },
         Err(error) => {
             db.execute(
                 "UPDATE tasks SET status = 'failed' WHERE id = ?1",
@@ -99,23 +164,7 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
     };
     let saved: Result<()> = (|| {
         let tx = db.transaction()?;
-        tx.execute(
-            "INSERT INTO turns (task_id, prompt, response) VALUES (?1, ?2, ?3)",
-            params![task_id, prompt, response.text],
-        )?;
-        let turn_id = tx.last_insert_rowid();
-        for usage in &response.usage {
-            tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", params![task_id, turn_id, agent_name, agent.worker, response.model.as_deref().unwrap_or(&agent.model), usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported])?;
-        }
-        let status = if response.error.is_some() {
-            "failed"
-        } else {
-            "completed"
-        };
-        tx.execute(
-            "UPDATE tasks SET status = ?1 WHERE id = ?2",
-            params![status, task_id],
-        )?;
+        save_response(&tx, task_id, prompt, agent_name, &result)?;
         tx.commit()?;
         Ok(())
     })();
@@ -126,10 +175,10 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
         )?;
         return Err(error);
     }
-    if let Some(error) = response.error {
+    if let Some(error) = result.response.error {
         return Err(error.into());
     }
-    Ok(response.text)
+    Ok(result.response.text)
 }
 
 fn invoke(

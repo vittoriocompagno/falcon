@@ -1,13 +1,15 @@
 #[cfg(feature = "core")]
 mod core;
-#[cfg(feature = "worker-codex")]
-mod worker_codex;
-#[cfg(feature = "worker-claude")]
-mod worker_claude;
-#[cfg(feature = "worker-agy")]
-mod worker_agy;
+#[cfg(feature = "core")]
+mod queue;
 #[cfg(feature = "core")]
 mod tokens;
+#[cfg(feature = "worker-agy")]
+mod worker_agy;
+#[cfg(feature = "worker-claude")]
+mod worker_claude;
+#[cfg(feature = "worker-codex")]
+mod worker_codex;
 #[cfg(feature = "worker-fake")]
 mod worker_fake;
 
@@ -34,6 +36,21 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "core")]
         [command, rest @ ..] if command == "tokens" => {
             print!("{}", tokens::report(std::path::Path::new("."), rest)?);
+            Ok(())
+        }
+        #[cfg(feature = "core")]
+        [cmd, flag, agent, prompt] if cmd == "enqueue" && flag == "--agent" => {
+            println!(
+                "{}",
+                queue::enqueue(std::path::Path::new("."), agent, prompt)?
+            );
+            Ok(())
+        }
+        #[cfg(feature = "core")]
+        [cmd] if cmd == "daemon" => queue::daemon(std::path::Path::new(".")),
+        #[cfg(feature = "core")]
+        [cmd] if cmd == "status" => {
+            print!("{}", queue::status(std::path::Path::new("."))?);
             Ok(())
         }
         _ => Err("usage: falcon --version | falcon run --agent <name> <prompt>".into()),

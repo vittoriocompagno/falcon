@@ -94,6 +94,12 @@ pub(crate) fn run(
         text: result.result,
         model: None,
         error: None,
-        usage: vec![LedgerUsage { input, cache_read: usage.cache_read_input_tokens, cache_write: usage.cache_creation_input_tokens, output: usage.output_tokens, cache_write_reported: true }],
+        usage: vec![LedgerUsage {
+            input,
+            cache_read: usage.cache_read_input_tokens,
+            cache_write: usage.cache_creation_input_tokens,
+            output: usage.output_tokens,
+            cache_write_reported: true,
+        }],
     })
 }

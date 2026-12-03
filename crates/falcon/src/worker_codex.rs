@@ -147,7 +147,13 @@ pub(crate) fn run(
                     text: answer.ok_or("Codex completed without an answer")?,
                     model: Some(resolved_model.to_owned()),
                     error: None,
-                    usage: vec![Usage { input, cache_read, cache_write, output, cache_write_reported: true }],
+                    usage: vec![Usage {
+                        input,
+                        cache_read,
+                        cache_write,
+                        output,
+                        cache_write_reported: true,
+                    }],
                 });
             }
             _ => {}
