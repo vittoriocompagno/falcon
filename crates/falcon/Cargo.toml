@@ -1,0 +1,31 @@
+[package]
+name = "falcon"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[features]
+default = ["core", "worker-fake"]
+core = ["dep:rusqlite", "dep:serde", "dep:toml"]
+worker-fake = ["core"]
+context = []
+plane = []
+worker-claude = []
+worker-codex = []
+worker-agy = []
+worker-loop = []
+telegram = []
+browser = []
+websearch = []
+voice = []
+twig = []
+sandbox = []
+
+[dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+toml = { version = "1.1", optional = true }
+
+[dev-dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+tempfile = "3.27"

@@ -1,0 +1,109 @@
+use std::{
+    error::Error,
+    fs,
+    path::{Component, Path, PathBuf},
+};
+
+use rusqlite::{Connection, params};
+use serde::Deserialize;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Deserialize)]
+struct Config {
+    database: PathBuf,
+    agents_dir: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct Agent {
+    worker: String,
+    model: String,
+    response_file: PathBuf,
+}
+
+pub(crate) struct Response {
+    pub text: String,
+    pub input: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub output: i64,
+}
+
+pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String> {
+    let mut parts = Path::new(agent_name).components();
+    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+        return Err("agent name must be a single path component".into());
+    }
+    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+    let agent_dir = root.join(config.agents_dir).join(agent_name);
+    let instructions = fs::read_to_string(agent_dir.join("AGENTS.md"))?;
+    let agent: Agent = toml::from_str(&fs::read_to_string(agent_dir.join("agent.toml"))?)?;
+    let mut db = Connection::open(root.join(config.database))?;
+    db.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE IF NOT EXISTS tasks (
+           id INTEGER PRIMARY KEY, agent TEXT NOT NULL, prompt TEXT NOT NULL,
+           status TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+         );
+         CREATE TABLE IF NOT EXISTS turns (
+           id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+           prompt TEXT NOT NULL, response TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS ledger (
+           id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+           turn_id INTEGER NOT NULL REFERENCES turns(id), agent TEXT NOT NULL,
+           worker TEXT NOT NULL, model TEXT NOT NULL, input INTEGER NOT NULL,
+           cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL,
+           ts TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+         );"
+    )?;
+    db.execute(
+        "INSERT INTO tasks (agent, prompt, status) VALUES (?1, ?2, 'running')",
+        params![agent_name, prompt],
+    )?;
+    let task_id = db.last_insert_rowid();
+    let response = match invoke(&agent, &agent_dir, &instructions, prompt) {
+        Ok(response) => response,
+        Err(error) => {
+            db.execute(
+                "UPDATE tasks SET status = 'failed' WHERE id = ?1",
+                [task_id],
+            )?;
+            return Err(error);
+        }
+    };
+    let saved: Result<()> = (|| {
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO turns (task_id, prompt, response) VALUES (?1, ?2, ?3)",
+            params![task_id, prompt, response.text],
+        )?;
+        let turn_id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params![task_id, turn_id, agent_name, agent.worker, agent.model, response.input, response.cache_read, response.cache_write, response.output])?;
+        tx.execute(
+            "UPDATE tasks SET status = 'completed' WHERE id = ?1",
+            [task_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = saved {
+        db.execute(
+            "UPDATE tasks SET status = 'failed' WHERE id = ?1",
+            [task_id],
+        )?;
+        return Err(error);
+    }
+    Ok(response.text)
+}
+
+fn invoke(agent: &Agent, dir: &Path, instructions: &str, prompt: &str) -> Result<Response> {
+    #[cfg(feature = "worker-fake")]
+    if agent.worker == "fake" {
+        return crate::worker_fake::run(&dir.join(&agent.response_file), instructions, prompt);
+    }
+    #[cfg(not(feature = "worker-fake"))]
+    let _ = (dir, instructions, prompt, &agent.response_file);
+    Err(format!("worker unavailable: {}", agent.worker).into())
+}

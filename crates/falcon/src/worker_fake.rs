@@ -1,0 +1,40 @@
+use std::{error::Error, fs, path::Path};
+
+use serde::Deserialize;
+
+use crate::core::Response;
+
+#[derive(Deserialize)]
+struct Fixture {
+    response: String,
+    input: i64,
+    cache_read: i64,
+    cache_write: i64,
+    output: i64,
+}
+
+pub(crate) fn run(
+    path: &Path,
+    _instructions: &str,
+    _prompt: &str,
+) -> Result<Response, Box<dyn Error>> {
+    let fixture: Fixture = toml::from_str(&fs::read_to_string(path)?)?;
+    if fixture.input < 0
+        || fixture.cache_read < 0
+        || fixture.cache_write < 0
+        || fixture.output < 0
+        || fixture
+            .cache_read
+            .checked_add(fixture.cache_write)
+            .is_none_or(|sum| sum > fixture.input)
+    {
+        return Err("invalid token counts in fake worker fixture".into());
+    }
+    Ok(Response {
+        text: fixture.response,
+        input: fixture.input,
+        cache_read: fixture.cache_read,
+        cache_write: fixture.cache_write,
+        output: fixture.output,
+    })
+}

@@ -6,8 +6,6 @@ Falcon runs AI agents on your own machine with your own subscriptions (Codex, Cl
 
 Status: early development. Linux and macOS only.
 
-Spec: link coming soon.
-
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).
