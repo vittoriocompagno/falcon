@@ -43,6 +43,7 @@ pub(crate) fn run(
             cache_write: fixture.cache_write,
             output: fixture.output,
             cache_write_reported: true,
+            input_interpreted: false,
         }],
     })
 }

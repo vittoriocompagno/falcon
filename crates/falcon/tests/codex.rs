@@ -165,3 +165,108 @@ send({'method':'turn/completed','params':{'threadId':'t','turn':{'id':'u','statu
     let row:(String,i64,i64,i64)=db.query_row("SELECT tasks.status,ledger.input,ledger.output,ledger.cache_write_reported FROM tasks JOIN ledger ON ledger.task_id=tasks.id",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
     assert_eq!(row, ("failed".into(), 5000, 900, 0));
 }
+
+fn codex_after_usage(tail: &str, timeout: u64) -> (bool, Option<(String, i64, i64)>) {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        format!("database='falcon.db'\nagents_dir='agents'\nworker_timeout_seconds={timeout}\n"),
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    let server = root.path().join("server");
+    fs::write(&server, format!(r##"#!/usr/bin/env python3
+import json,sys,time
+def read(): return json.loads(sys.stdin.readline())
+def send(x): print(json.dumps(x),flush=True)
+msg=read(); send({{'id':msg['id'],'result':{{}}}})
+read()
+msg=read(); send({{'id':msg['id'],'result':{{'thread':{{'id':'t'}},'model':'fixture'}}}})
+msg=read(); send({{'id':msg['id'],'result':{{'turn':{{'id':'u'}}}}}})
+send({{'method':'thread/tokenUsage/updated','params':{{'threadId':'t','tokenUsage':{{'total':{{'inputTokens':700,'cachedInputTokens':100,'cacheWriteInputTokens':50,'outputTokens':30}}}}}}}})
+{tail}
+"##)).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        format!(
+            "worker='codex'\nmodel='fixture'\ncommand='{}'\n",
+            server.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap();
+    let db = Connection::open(root.path().join("falcon.db")).unwrap();
+    let row = db
+        .query_row(
+            "SELECT tasks.status,ledger.input,ledger.output FROM tasks JOIN ledger ON ledger.task_id=tasks.id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    (out.status.success(), row)
+}
+
+#[test]
+fn codex_timeout_keeps_usage_already_received() {
+    let (success, row) = codex_after_usage("time.sleep(30)", 1);
+    assert!(!success);
+    assert_eq!(row, Some(("failed".into(), 700, 30)));
+}
+
+#[test]
+fn codex_unsupported_interaction_keeps_usage_already_received() {
+    let (success, row) = codex_after_usage(
+        "send({'id':99,'method':'item/commandExecution/requestApproval','params':{'threadId':'t'}})\ntime.sleep(30)",
+        20,
+    );
+    assert!(!success);
+    assert_eq!(row, Some(("failed".into(), 700, 30)));
+}
+
+#[test]
+fn codex_failed_turn_without_usage_reports_the_turn_error() {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database='falcon.db'\nagents_dir='agents'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    let server = root.path().join("server");
+    fs::write(&server, r##"#!/usr/bin/env python3
+import json,sys
+def read(): return json.loads(sys.stdin.readline())
+def send(x): print(json.dumps(x),flush=True)
+msg=read(); send({'id':msg['id'],'result':{}})
+read()
+msg=read(); send({'id':msg['id'],'result':{'thread':{'id':'t'},'model':'fixture'}})
+msg=read(); send({'id':msg['id'],'result':{'turn':{'id':'u'}}})
+send({'method':'turn/completed','params':{'threadId':'t','turn':{'id':'u','status':'failed','error':{'message':'limit','codexErrorInfo':'usageLimitExceeded'}}}})
+"##).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        format!(
+            "worker='codex'\nmodel='fixture'\ncommand='{}'\n",
+            server.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("usageLimitExceeded"), "{stderr}");
+}

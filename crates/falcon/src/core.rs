@@ -73,6 +73,8 @@ pub(crate) struct Usage {
     pub cache_write: i64,
     pub output: i64,
     pub cache_write_reported: bool,
+    /// Input rebuilt by Falcon from a worker convention, not a total the worker reported.
+    pub input_interpreted: bool,
 }
 
 pub(crate) fn save_response(
@@ -90,7 +92,7 @@ pub(crate) fn save_response(
     )?;
     let turn_id = tx.last_insert_rowid();
     for usage in &response.usage {
-        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", params![task_id, turn_id, agent_name, result.worker, response.model.as_deref().unwrap_or(&result.model), usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported])?;
+        tx.execute("INSERT INTO ledger (task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, cache_write_reported, input_interpreted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)", params![task_id, turn_id, agent_name, result.worker, response.model.as_deref().unwrap_or(&result.model), usage.input, usage.cache_read, usage.cache_write, usage.output, usage.cache_write_reported, usage.input_interpreted])?;
     }
     let status = if response.error.is_some() {
         "failed"
@@ -155,6 +157,20 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
     if !has_superseded {
         tx.execute(
             "ALTER TABLE turns ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    let has_interpreted = {
+        let mut stmt = tx.prepare("PRAGMA table_info(ledger)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        names
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|name| name == "input_interpreted")
+    };
+    if !has_interpreted {
+        tx.execute(
+            "ALTER TABLE ledger ADD COLUMN input_interpreted INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }

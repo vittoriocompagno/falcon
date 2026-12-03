@@ -257,3 +257,156 @@ fn claude_failure_keeps_bounded_stderr_in_error() {
     assert!(stderr.contains("quota exhausted"), "{stderr}");
     assert!(stderr.len() < 4096, "stderr not bounded: {}", stderr.len());
 }
+
+#[cfg(target_os = "linux")]
+fn claude_fixture(script: &str, timeout: u64) -> tempfile::TempDir {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        format!("database='falcon.db'\nagents_dir='agents'\nworker_timeout_seconds={timeout}\n"),
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        "worker='claude'\nmodel='fixture'\n",
+    )
+    .unwrap();
+    let fake = root.path().join("claude");
+    fs::write(&fake, script).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    root
+}
+
+#[cfg(target_os = "linux")]
+fn run_with_limit(
+    root: &std::path::Path,
+    limit: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::{io::Read, thread, time::Instant};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args(["run", "--agent", "tester", "hello"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            return None;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let status = child.wait().unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut stderr)
+        .unwrap();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn kill_pidfile(root: &std::path::Path) {
+    if let Ok(pid) = fs::read_to_string(root.join("escaped.pid")) {
+        let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn timeout_holds_when_a_descendant_leaves_the_group_with_output_open() {
+    let root = claude_fixture(
+        "#!/bin/sh\ncat >/dev/null\nsetsid sleep 60 &\necho $! > escaped.pid\nsleep 60\n",
+        1,
+    );
+    let out = run_with_limit(root.path(), std::time::Duration::from_secs(8));
+    kill_pidfile(root.path());
+    let out = out.expect("falcon run stayed blocked on the worker output");
+    assert!(!out.status.success());
+    let db = Connection::open(root.path().join("falcon.db")).unwrap();
+    let status: String = db
+        .query_row("SELECT status FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "failed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finished_turn_is_not_held_by_a_descendant_that_keeps_output_open() {
+    let root = claude_fixture(
+        r##"#!/bin/sh
+cat >/dev/null
+setsid sleep 60 &
+echo $! > escaped.pid
+printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}'
+"##,
+        30,
+    );
+    let out = run_with_limit(root.path(), std::time::Duration::from_secs(8));
+    kill_pidfile(root.path());
+    let out = out.expect("falcon run waited for a descendant after the worker finished");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn group_members_left_after_a_normal_exit_are_stopped() {
+    let root = claude_fixture(
+        r##"#!/bin/sh
+cat >/dev/null
+sleep 60 >/dev/null 2>&1 &
+echo $! > escaped.pid
+printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}'
+"##,
+        30,
+    );
+    let out = run_with_limit(root.path(), std::time::Duration::from_secs(8)).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pid = fs::read_to_string(root.path().join("escaped.pid")).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut alive = true;
+    while alive && std::time::Instant::now() < deadline {
+        alive = fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+            .map(|s| s.split_whitespace().nth(2) != Some("Z"))
+            .unwrap_or(false);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    kill_pidfile(root.path());
+    assert!(!alive, "worker group member survived a finished turn");
+}

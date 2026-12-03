@@ -169,8 +169,9 @@ fn active_lease_is_renewed_while_worker_runs() {
     assert_eq!((attempts, count), (1, 1));
 }
 
-#[test]
-fn expired_lease_does_not_discard_finished_attempt_usage() {
+/// Runs one slow fake attempt, freezes the daemon past its lease, optionally lets
+/// another owner claim the task meanwhile, and reports what the daemon saved.
+fn attempt_after_frozen_daemon(takeover: bool) -> (i64, String, i64, i64) {
     let root = tempdir().unwrap();
     let agent = root.path().join("agents/tester");
     fs::create_dir_all(&agent).unwrap();
@@ -207,6 +208,7 @@ fn expired_lease_does_not_discard_finished_attempt_usage() {
         .spawn()
         .unwrap();
     let db = Connection::open(root.path().join("falcon.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
     let start = Instant::now();
     loop {
         let state: String = db
@@ -225,7 +227,15 @@ fn expired_lease_does_not_discard_finished_attempt_usage() {
             .unwrap()
             .success()
     );
-    thread::sleep(Duration::from_secs(4));
+    thread::sleep(Duration::from_secs(3));
+    if takeover {
+        db.execute(
+            "UPDATE tasks SET lease_owner='other-daemon',lease_until=unixepoch()+60",
+            [],
+        )
+        .unwrap();
+    }
+    thread::sleep(Duration::from_secs(1));
     assert!(
         Command::new("kill")
             .args(["-CONT", &daemon.id().to_string()])
@@ -234,19 +244,19 @@ fn expired_lease_does_not_discard_finished_attempt_usage() {
             .success()
     );
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut count;
     loop {
-        count = db
-            .query_row("SELECT count(*) FROM ledger", [], |r| r.get::<_, i64>(0))
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM ledger", [], |r| r.get(0))
             .unwrap();
         if count >= 1 || Instant::now() > deadline {
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
+    // Leave the daemon time to (wrongly) start a second attempt before stopping it.
+    thread::sleep(Duration::from_millis(1500));
     daemon.kill().unwrap();
     daemon.wait().unwrap();
-    assert!(count >= 1, "finished attempt usage lost");
     let superseded: i64 = db
         .query_row(
             "SELECT superseded FROM turns ORDER BY id LIMIT 1",
@@ -254,7 +264,34 @@ fn expired_lease_does_not_discard_finished_attempt_usage() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(superseded, 1);
+    let status: String = db
+        .query_row("SELECT status FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    let attempts: i64 = db
+        .query_row("SELECT attempts FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    let ledger: i64 = db
+        .query_row("SELECT count(*) FROM ledger", [], |r| r.get(0))
+        .unwrap();
+    (superseded, status, attempts, ledger)
+}
+
+#[test]
+fn expired_lease_still_held_by_the_daemon_accepts_the_result() {
+    let (superseded, status, attempts, ledger) = attempt_after_frozen_daemon(false);
+    assert_eq!(
+        (superseded, status.as_str(), attempts, ledger),
+        (0, "completed", 1, 1)
+    );
+}
+
+#[test]
+fn expired_lease_taken_by_another_owner_keeps_usage_as_superseded() {
+    let (superseded, status, attempts, ledger) = attempt_after_frozen_daemon(true);
+    assert_eq!(
+        (superseded, status.as_str(), attempts, ledger),
+        (1, "running", 1, 1)
+    );
 }
 
 #[cfg(all(target_os = "linux", feature = "worker-claude"))]

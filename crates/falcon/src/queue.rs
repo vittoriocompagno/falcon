@@ -119,7 +119,7 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
                     == Err(mpsc::RecvTimeoutError::Timeout)
                 {
                     if let Ok(conn) = Connection::open(&heartbeat_path) {
-                        let _=conn.execute("UPDATE tasks SET lease_until=unixepoch()+?3 WHERE id=?1 AND lease_owner=?2 AND status='running' AND lease_until>unixepoch()",params![id,heartbeat_owner,lease as i64]);
+                        let _=conn.execute("UPDATE tasks SET lease_until=unixepoch()+?3 WHERE id=?1 AND lease_owner=?2 AND status='running'",params![id,heartbeat_owner,lease as i64]);
                     }
                 }
             });
@@ -127,7 +127,12 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
             let _ = stop.send(());
             let _ = heartbeat.join();
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let owned:i64=tx.query_row("SELECT count(*) FROM tasks WHERE id=?1 AND lease_owner=?2 AND status='running' AND lease_until>unixepoch()",params![id,owner],|r|r.get(0))?;
+            // An expired lease that nobody else claimed is still ours: the result counts.
+            let owned: i64 = tx.query_row(
+                "SELECT count(*) FROM tasks WHERE id=?1 AND lease_owner=?2 AND status='running'",
+                params![id, owner],
+                |r| r.get(0),
+            )?;
             match result {
                 Ok(result) => {
                     crate::core::save_response(&tx, id, &prompt, &agent, &result, owned != 1)?;
