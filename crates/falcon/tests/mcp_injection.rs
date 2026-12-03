@@ -103,7 +103,8 @@ fn claude_session_gets_the_falcon_server_when_enabled() {
 
     let args = fs::read_to_string(root.path().join("arguments.txt")).unwrap();
     let tools = fs::read_to_string(root.path().join("tools.txt")).unwrap();
-    assert_eq!(tools, "skill_load\ntools_open");
+    assert!(tools.lines().any(|line| line == "skill_load"), "{tools}");
+    assert!(tools.lines().any(|line| line == "tools_open"), "{tools}");
     let lines: Vec<&str> = args.lines().collect();
     assert!(lines.contains(&"--strict-mcp-config"), "{args}");
     assert!(lines.contains(&"--restricted"), "{args}");
@@ -113,6 +114,8 @@ fn claude_session_gets_the_falcon_server_when_enabled() {
     assert_eq!(lines[allowed + 1], "mcp__falcon");
     let tools_flag = lines.iter().position(|a| *a == "--tools").unwrap();
     assert_eq!(lines[tools_flag + 1], "");
+    // The server knows the task of the session: `falcon run` made task 1.
+    assert!(args.contains(r#""--task","1""#), "{args}");
     assert!(!root.path().join(".claude").exists());
 }
 
@@ -180,6 +183,7 @@ send({{'method':'turn/completed','params':{{'threadId':'t1','turn':{{'id':'turn1
     run_falcon(root.path());
 
     let tools = fs::read_to_string(root.path().join("tools.txt")).unwrap();
-    assert_eq!(tools, "skill_load\ntools_open");
+    assert!(tools.lines().any(|line| line == "skill_load"), "{tools}");
+    assert!(tools.lines().any(|line| line == "tools_open"), "{tools}");
     assert!(!root.path().join(".codex").exists());
 }

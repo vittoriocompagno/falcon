@@ -42,7 +42,14 @@ struct Config {
 }
 
 /// What a tool call sees.
-struct Context {
+pub(crate) struct Context {
+    /// The Falcon root this server was started for.
+    pub(crate) root: PathBuf,
+    /// The agent whose session this server serves.
+    pub(crate) agent: String,
+    /// The task the session works on, when the worker passed `--task`.
+    #[cfg_attr(not(feature = "plane"), allow(dead_code))]
+    pub(crate) task: Option<i64>,
     skills: Option<PathBuf>,
     output_root: PathBuf,
     output_dir: PathBuf,
@@ -50,18 +57,18 @@ struct Context {
 }
 
 /// A tool result: text for the model, or an error message shown as a tool error.
-type Outcome = std::result::Result<String, String>;
+pub(crate) type Outcome = std::result::Result<String, String>;
 
 /// One tool of the server. Add a tool by adding an entry to [`TOOLS`]; with
 /// `extra: true` it stays hidden until the model opens it with `tools_open`.
-struct Tool {
-    name: &'static str,
+pub(crate) struct Tool {
+    pub(crate) name: &'static str,
     /// One line shown by `tools_open` for extra tools.
-    summary: &'static str,
-    description: fn(&Context) -> String,
-    schema: fn() -> Value,
-    call: fn(&Context, &Value) -> Outcome,
-    extra: bool,
+    pub(crate) summary: &'static str,
+    pub(crate) description: fn(&Context) -> String,
+    pub(crate) schema: fn() -> Value,
+    pub(crate) call: fn(&Context, &Value) -> Outcome,
+    pub(crate) extra: bool,
 }
 
 const TOOLS_OPEN: &str = "tools_open";
@@ -103,11 +110,17 @@ fn string_args(names: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":names})
 }
 
-/// Runs the server for `--root <dir> --agent <name>` until stdin closes.
+/// Runs the server for `--root <dir> --agent <name> [--task <id>]` until stdin closes.
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    let (root, agent) = match args {
-        [r, root, a, agent] if r == "--root" && a == "--agent" => (Path::new(root), agent),
-        _ => return Err("usage: falcon __mcp --root <dir> --agent <name>".into()),
+    const USAGE: &str = "usage: falcon __mcp --root <dir> --agent <name> [--task <id>]";
+    let (root, agent, task) = match args {
+        [r, root, a, agent] if r == "--root" && a == "--agent" => (Path::new(root), agent, None),
+        [r, root, a, agent, t, task] if r == "--root" && a == "--agent" && t == "--task" => (
+            Path::new(root),
+            agent,
+            Some(task.parse::<i64>().map_err(|_| USAGE)?),
+        ),
+        _ => return Err(USAGE.into()),
     };
     crate::core::single_component(agent)?;
     let root = root.canonicalize()?;
@@ -126,6 +139,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     }
     let mut server = Server {
         context: Context {
+            root: root.to_path_buf(),
+            agent: agent.clone(),
+            task,
             skills: config.skills_dir.map(|dir| resolve(&root, &dir)),
             output_root: output_root.clone(),
             output_dir: output_dir.clone(),
@@ -237,6 +253,11 @@ impl Server {
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": true}},
                     "serverInfo": {"name": "falcon", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": format!(
+                        "Falcon MCP server for agent {} (root {}).",
+                        self.context.agent,
+                        self.context.root.display()
+                    ),
                 })
             }
             "ping" => json!({}),
@@ -255,8 +276,7 @@ impl Server {
                     }
                     return replies;
                 }
-                match TOOLS
-                    .iter()
+                match all_tools()
                     .find(|t| t.name == name && (!t.extra || self.opened.contains(&t.name)))
                 {
                     Some(tool) => {
@@ -278,16 +298,14 @@ impl Server {
     }
 
     fn hidden(&self) -> Vec<&'static Tool> {
-        TOOLS
-            .iter()
+        all_tools()
             .filter(|t| t.extra && !self.opened.contains(&t.name))
             .collect()
     }
 
     fn visible(&self) -> Vec<Value> {
         let describe = |name: &str, description: String, schema: Value| json!({"name": name, "description": description, "inputSchema": schema});
-        let mut tools: Vec<Value> = TOOLS
-            .iter()
+        let mut tools: Vec<Value> = all_tools()
             .filter(|t| !t.extra)
             .map(|t| describe(t.name, (t.description)(&self.context), (t.schema)()))
             .collect();
@@ -304,8 +322,7 @@ impl Server {
             ));
         }
         tools.extend(
-            TOOLS
-                .iter()
+            all_tools()
                 .filter(|t| self.opened.contains(&t.name))
                 .map(|t| describe(t.name, (t.description)(&self.context), (t.schema)())),
         );
@@ -685,4 +702,17 @@ fn short(line: &str) -> String {
     cut.truncate(cut.trim_end().len());
     cut.push('…');
     cut
+}
+
+/// Tools of the optional modules, in registration order.
+fn module_tools() -> impl Iterator<Item = &'static Tool> {
+    let tools = std::iter::empty();
+    #[cfg(feature = "plane")]
+    let tools = tools.chain(crate::delegation::tools());
+    tools
+}
+
+/// The built-in tools followed by the tools of the optional modules.
+fn all_tools() -> impl Iterator<Item = &'static Tool> {
+    TOOLS.iter().chain(module_tools())
 }

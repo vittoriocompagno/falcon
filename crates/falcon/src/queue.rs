@@ -129,6 +129,16 @@ pub(crate) fn status(root: &Path) -> Result<String> {
     Ok(out)
 }
 
+/// Wakes the senders of the delegations answered by the given finished tasks.
+#[cfg(feature = "plane")]
+fn wake_delegations(root: &Path, tasks: &[i64]) {
+    for id in tasks {
+        if let Err(error) = crate::delegation::on_task_finished(root, *id) {
+            eprintln!("falcon: task {id}: delegation wake-up failed: {error}");
+        }
+    }
+}
+
 pub(crate) fn daemon(root: &Path) -> Result<()> {
     let invalid = crate::core::invalid_agents(root)?;
     for (name, error) in invalid {
@@ -148,6 +158,11 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
         eprintln!(
             "falcon: idle compaction enabled for agent {name}: idle sessions are summarized by paid requests to loop/{model}"
         );
+    }
+    // Delegations whose task finished while no daemon could wake their sender.
+    #[cfg(feature = "plane")]
+    if let Err(error) = crate::delegation::recover(root) {
+        eprintln!("falcon: delegation recovery failed: {error}");
     }
     crate::routines::start(root, &path)?;
     #[cfg(feature = "worker-loop")]
@@ -169,6 +184,12 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
             continue;
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Tasks the attempt cap gives up on; their delegations still need a wake-up.
+        #[cfg(feature = "plane")]
+        let exhausted: Vec<i64> = tx
+            .prepare("SELECT id FROM tasks WHERE attempts >= ?1 AND (status='queued' OR (status='running' AND lease_owner IS NOT NULL AND lease_until <= unixepoch()))")?
+            .query_map([config.max_attempts], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         tx.execute("UPDATE tasks SET status='failed',lease_owner=NULL,lease_until=NULL WHERE attempts >= ?1 AND (status='queued' OR (status='running' AND lease_owner IS NOT NULL AND lease_until <= unixepoch()))",[config.max_attempts])?;
         let task:Option<(i64,String,String)>=tx.query_row("SELECT id,agent,prompt FROM tasks WHERE status='queued' OR (status='running' AND lease_owner IS NOT NULL AND lease_until <= unixepoch()) ORDER BY id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         if let Some((id, agent, prompt)) = task {
@@ -179,6 +200,8 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
             );
             tx.execute("UPDATE tasks SET status='running', attempts=attempts+1, lease_owner=?1, lease_until=unixepoch()+?3 WHERE id=?2",params![owner,id,lease as i64])?;
             tx.commit()?;
+            #[cfg(feature = "plane")]
+            wake_delegations(root, &exhausted);
             let (stop, heartbeat_stop) = mpsc::channel::<()>();
             let heartbeat_path = path.clone();
             let heartbeat_owner = owner.clone();
@@ -192,7 +215,7 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
                     }
                 }
             });
-            let chain = crate::core::run_worker(root, &agent, &prompt);
+            let chain = crate::core::run_worker(root, &agent, &prompt, id);
             let _ = stop.send(());
             let _ = heartbeat.join();
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -220,8 +243,12 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
                 )?;
             }
             tx.commit()?;
+            #[cfg(feature = "plane")]
+            wake_delegations(root, &[id]);
         } else {
             tx.commit()?;
+            #[cfg(feature = "plane")]
+            wake_delegations(root, &exhausted);
             thread::sleep(Duration::from_millis(200));
         }
     }
