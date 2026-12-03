@@ -1,5 +1,7 @@
 #[cfg(feature = "mcp")]
 mod approvals;
+#[cfg(feature = "plane")]
+mod channels;
 #[cfg(feature = "core")]
 mod core;
 #[cfg(feature = "plane")]
@@ -101,6 +103,11 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
                 "{}",
                 approvals::command(std::path::Path::new("."), cmd, rest)?
             );
+            Ok(())
+        }
+        #[cfg(feature = "plane")]
+        [cmd, rest @ ..] if cmd == "channel" => {
+            print!("{}", channels::command(std::path::Path::new("."), rest)?);
             Ok(())
         }
         #[cfg(feature = "core")]

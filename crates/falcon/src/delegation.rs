@@ -20,7 +20,7 @@ use std::{error::Error, path::Path};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Opens the Falcon database with the delegation table in place.
-fn database(root: &Path) -> Result<Connection> {
+pub(crate) fn database(root: &Path) -> Result<Connection> {
     let (db, _) = crate::core::database(root)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS delegations (
@@ -145,12 +145,26 @@ fn awaiting_approval(tx: &Transaction<'_>, task_id: i64) -> Result<bool> {
         )?)
 }
 
+#[cfg(feature = "mcp")]
+/// The task a chain of delegations started from: `task` itself unless it is the
+/// task or the wake-up of a delegation, then that delegation's root.
+pub(crate) fn root_task(db: &Connection, task: i64) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT COALESCE(
+           (SELECT COALESCE(root_task, origin_task) FROM delegations
+             WHERE task_id = ?1 OR wake_task = ?1 ORDER BY id LIMIT 1),
+           ?1)",
+        [task],
+        |r| r.get(0),
+    )
+}
+
 /// Closes delegation `id` and queues the wake-up task for its sender.
 fn close(tx: &Transaction<'_>, id: i64, status: &str, outcome: &str) -> Result<()> {
-    let (sender, recipient, brief): (String, String, String) = tx.query_row(
-        "SELECT sender, recipient, brief FROM delegations WHERE id = ?1",
+    let (sender, recipient, brief, origin): (String, String, String, Option<i64>) = tx.query_row(
+        "SELECT sender, recipient, brief, origin_task FROM delegations WHERE id = ?1",
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let prompt = format!(
         "Delegation {id} to {recipient} is {status}.\n\nYour brief:\n{brief}\n\nOutcome:\n{outcome}"
@@ -160,6 +174,10 @@ fn close(tx: &Transaction<'_>, id: i64, status: &str, outcome: &str) -> Result<(
         params![sender, prompt],
     )?;
     let wake = tx.last_insert_rowid();
+    // The sender's channel turn, if it was one, is answered by the wake-up.
+    if let Some(origin) = origin {
+        crate::channels::hand_over(tx, origin, wake)?;
+    }
     tx.execute(
         "UPDATE delegations SET status = ?2, outcome = ?3, wake_task = ?4 WHERE id = ?1 AND status = 'open'",
         params![id, status, outcome, wake],
@@ -385,16 +403,7 @@ fn delegate(context: &Context, arguments: &Value) -> Outcome {
     // The task the whole exchange started from: wake-ups and sub-delegations count
     // against the cap of the task that began it.
     let root_task: Option<i64> = match origin {
-        Some(task) => tx
-            .query_row(
-                "SELECT COALESCE(
-                   (SELECT COALESCE(root_task, origin_task) FROM delegations
-                     WHERE task_id = ?1 OR wake_task = ?1 ORDER BY id LIMIT 1),
-                   ?1)",
-                [task],
-                |r| r.get(0),
-            )
-            .map_err(internal)?,
+        Some(task) => Some(root_task(&tx, task).map_err(internal)?),
         None => None,
     };
     if let Some(task) = root_task {
@@ -429,6 +438,10 @@ fn delegate(context: &Context, arguments: &Value) -> Outcome {
     )
     .map_err(internal)?;
     let id = tx.last_insert_rowid();
+    // A channel turn that delegates answers the channel from its wake-up.
+    if let Some(task) = origin {
+        crate::channels::defer(&tx, task).map_err(internal)?;
+    }
     tx.commit().map_err(internal)?;
     Ok(format!(
         "Delegation {id} queued for {to}. End your turn now: Falcon wakes you with the outcome in a new task."
