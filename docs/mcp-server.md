@@ -45,6 +45,18 @@ Add an entry to `TOOLS` in `crates/falcon/src/mcp.rs`: name, one-line summary, d
 - **Codex**: `codex app-server` gets `-c mcp_servers.falcon.command=...` and `-c mcp_servers.falcon.args=[...]` overrides for that process only; `~/.codex/config.toml` is never edited. Other servers in the user's Codex config remain active.
 - **agy**: the CLI only configures MCP servers persistently (`agy mcp add` writes the user configuration), so Falcon does not inject the server into agy sessions; `mcp = true` has no effect there.
 
+## Tables and sites tools
+
+With the `tables` feature the server offers three always-visible tools over shared tables in Falcon's SQLite database. Every agent sees the same tables; a table `x` is stored as `shared_x` and listed in `shared_tables` with its creator.
+
+- `table_create(name, columns)`: names are one lowercase identifier (`a-z`, `0-9`, `_`, starting with a letter, at most 48 characters); table names `tables` and `sqlite*` and column names `id`, `rowid`, `oid` and `_rowid_` are reserved. Every row gets an integer `id`.
+- `table_read(name, limit, offset, where)`: rows as compact arrays under `columns`, with `total` and `next_offset` when more rows remain. `limit` is 1 to 200 (default 50); `where` is an object of `column: value` equality tests. Without `name` the tool lists the tables and their row counts.
+- `table_update(name, row)`: inserts `row` when it has no `id`, otherwise updates the given columns of that row.
+
+The model never writes SQL: identifiers are validated and quoted, values are JSON strings, numbers, booleans or null bound as parameters. A table has at most 32 columns, a value at most 4,096 bytes and a row at most 16,384 bytes. `[tables]` in `falcon.toml` sets `max_tables` (default 100) and `max_rows` per table (default 10,000); unknown keys are refused.
+
+With the `sites` feature, `site_publish(dir, confirmed)` prepares the publication of a static site folder to Cloudflare Pages. `dir` is a relative folder inside the Falcon root; symlinks, hidden files and anything but static files (HTML, CSS, JS, JSON, images, fonts, media, `_headers`, `_redirects`) are refused, within `max_files` (default 1,000) and `max_bytes` (default 25 MiB) from `[sites]`. Without `confirmed = true` the tool returns the plan (files and bytes) and tells the model to get the user's yes with `ask_user` first. With `confirmed = true` it needs `cloudflare_account` and `api_token_env` in `[sites]` (and optionally `project`, defaulting to the folder name); the token is read only from the named environment variable, injected by keytwig. The upload itself is not implemented yet: the tool never sends anything and says so.
+
 ## Measurement
 
 Real turns on 2026-12-03, prompt `Say hello.`, `AGENTS.md` `Answer in one short sentence.`, `skills_dir = "~/skills"`, ledger values:
