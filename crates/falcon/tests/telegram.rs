@@ -878,3 +878,43 @@ fn group_preview_uses_message_and_edit_not_private_chat_draft() {
         "missing final edit: {calls:?}"
     );
 }
+
+/// M16-1: a key in the wrong table stops the start instead of being ignored.
+#[test]
+fn unknown_telegram_keys_stop_the_start() {
+    let root = tempdir().unwrap();
+    setup(root.path(), &[("tester", Some(7), "answer", 0)], "");
+    let server = FakeTelegram::start(vec![], |_, _| None);
+    let mut config = fs::read_to_string(root.path().join("falcon.toml")).unwrap();
+    let write = |config: &str| fs::write(root.path().join("falcon.toml"), config).unwrap();
+
+    // `max_parallel_turns` belongs to [telegram], not to a topic.
+    let wrong_table = config.replace(
+        "[[telegram.topics]]\nchat_id=123\n",
+        "[[telegram.topics]]\nchat_id=123\nmax_parallel_turns=1\n",
+    );
+    assert_ne!(wrong_table, config);
+    write(&wrong_table);
+    let wrong = run_once(root.path(), &server);
+    assert!(!wrong.status.success());
+    let stderr = String::from_utf8_lossy(&wrong.stderr);
+    assert!(stderr.contains("max_parallel_turns"), "{stderr}");
+    assert!(server.calls().is_empty(), "{:?}", server.calls());
+
+    // A key nobody knows, in [telegram].
+    config = config.replace("[telegram]\n", "[telegram]\nmax_parallel_turn=2\n");
+    write(&config);
+    let unknown = run_once(root.path(), &server);
+    assert!(!unknown.status.success());
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("max_parallel_turn"), "{stderr}");
+    assert!(server.calls().is_empty(), "{:?}", server.calls());
+
+    // The right place still starts.
+    config = config.replace(
+        "[telegram]\nmax_parallel_turn=2\n",
+        "[telegram]\nmax_parallel_turns=1\n",
+    );
+    write(&config);
+    assert_ok(&run_once(root.path(), &server));
+}

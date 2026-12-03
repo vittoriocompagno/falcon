@@ -31,8 +31,10 @@ fn default_idle() -> u64 {
 fn default_tokens() -> i64 {
     32000
 }
+/// The variable the loop worker reads when `api_key_env` is not set.
+const DEFAULT_KEY: &str = "FALCON_LOOP_API_KEY";
 fn default_key() -> String {
-    "FALCON_LOOP_API_KEY".into()
+    DEFAULT_KEY.into()
 }
 fn default_response_bytes() -> u64 {
     1024 * 1024
@@ -62,13 +64,21 @@ pub(crate) fn capture_key(root: &Path) {
         Ok(Some(c)) => c.api_key_env,
         _ => default_key(),
     };
-    if !valid_env_name(&name) {
-        return;
-    }
-    let key = std::env::var(&name).ok();
+    let key = if valid_env_name(&name) {
+        let key = std::env::var(&name).ok();
+        // SAFETY: called from `main` while the process is still single-threaded.
+        unsafe {
+            std::env::remove_var(&name);
+        }
+        key
+    } else {
+        None
+    };
+    // The default name leaves the environment too, whatever `api_key_env` says: a
+    // copy of the key under it would otherwise reach the command-line workers.
     // SAFETY: called from `main` while the process is still single-threaded.
     unsafe {
-        std::env::remove_var(&name);
+        std::env::remove_var(DEFAULT_KEY);
     }
     let _ = KEY.set(key);
 }
@@ -183,7 +193,15 @@ fn request(c: &LoopConfig, model: &str, messages: Vec<Value>, timeout: u64) -> R
     if let Some(key) = key {
         call = call.bearer_auth(key);
     }
-    let http = call.send()?.error_for_status()?;
+    let http = call.send()?;
+    let status = http.status();
+    if status.is_redirection() {
+        return Err(format!(
+            "loop endpoint answered with a redirect ({status}); redirects are not followed, point endpoint at the final URL"
+        )
+        .into());
+    }
+    let http = http.error_for_status()?;
     // Read at most one byte past the cap: an oversized answer is refused, never buffered.
     let mut body = Vec::new();
     http.take(c.max_response_bytes + 1).read_to_end(&mut body)?;

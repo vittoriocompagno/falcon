@@ -322,3 +322,34 @@ fn routine_on_missing_or_invalid_agent_is_rejected_at_startup() {
         .unwrap_or(0);
     assert_eq!(tasks, 0);
 }
+
+/// M32-1: beyond the connection cap a valid request is refused with 503, and the
+/// idle connections that reach their deadline leave no line on stderr.
+#[test]
+fn webhook_over_the_connection_cap_answers_503_without_stderr_noise() {
+    let port = free_port();
+    let root = fixture(&hook_config(port));
+    let _daemon = start_logged(root.path(), "daemon.log", TOKEN);
+    let idle: Vec<TcpStream> = (0..70).map(|_| connect(port)).collect();
+    thread::sleep(Duration::from_millis(200));
+    let refused = post(&mut connect(port), TOKEN);
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused:?}");
+    // Every idle connection has a two-second deadline.
+    thread::sleep(Duration::from_millis(2600));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let response = post(&mut connect(port), TOKEN);
+        if response.starts_with("HTTP/1.1 202") {
+            break;
+        }
+        assert!(response.starts_with("HTTP/1.1 503"), "{response:?}");
+        assert!(Instant::now() < deadline, "webhook stayed saturated");
+        thread::sleep(Duration::from_millis(200));
+    }
+    // Let the last idle connections finish before reading the log.
+    thread::sleep(Duration::from_millis(2600));
+    let log = fs::read_to_string(root.path().join("daemon.log")).unwrap();
+    assert!(!log.contains("webhook request"), "{log}");
+    drop(idle);
+    wait_tasks(root.path(), 1);
+}

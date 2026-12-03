@@ -130,6 +130,9 @@ fn missing_agent_instructions_prevent_the_run() {
         .unwrap();
     assert!(!result.status.success());
     assert!(!root.path().join("falcon.db").exists());
+    // M32-2: the error names the missing file, like `enqueue` does.
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("agents/tester/AGENTS.md"), "{stderr}");
 }
 
 #[test]
