@@ -63,6 +63,10 @@ pub(crate) fn run(
         "--tools",
         "",
     ]);
+    #[cfg(feature = "telegram")]
+    if crate::telegram_progress::active() {
+        command.arg("--include-partial-messages");
+    }
     if mcp.is_some() {
         // `--tools ""` removes built-in tools only; MCP tools need permission in
         // print mode, granted here for Falcon's server alone.
@@ -93,6 +97,14 @@ pub(crate) fn run(
                 continue;
             }
             let event: serde_json::Value = serde_json::from_str(&line)?;
+            #[cfg(feature = "telegram")]
+            if event["type"] == "stream_event"
+                && event["event"]["type"] == "content_block_delta"
+                && event["event"]["delta"]["type"] == "text_delta"
+                && let Some(text) = event["event"]["delta"]["text"].as_str()
+            {
+                crate::telegram_progress::emit(text);
+            }
             limit_reached |= is_limit_event(&event);
             if !overage
                 && (event["rate_limit_info"]["isUsingOverage"] == true

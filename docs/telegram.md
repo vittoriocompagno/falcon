@@ -1,0 +1,53 @@
+# Telegram chat
+
+The optional `telegram` feature uses teloxide long polling. Configure a dedicated bot and its authorized user IDs and routes in `falcon.toml`:
+
+```toml
+[telegram]
+allowed_users = [123456]
+# Turns of different topics that may run at the same time (default 4).
+max_parallel_turns = 4
+
+# A forum topic in a group, or a topic in a private chat.
+[[telegram.topics]]
+chat_id = -1001234567890
+thread_id = 1
+agent = "coder"
+
+# A whole private chat without topics: leave out thread_id.
+[[telegram.topics]]
+chat_id = 123456
+agent = "helper"
+```
+
+IDs above are examples. Each route is unique and an agent has one configured route. Only messages whose sender ID is in `allowed_users` and whose chat and topic both match a route reach a worker. A route without `thread_id` matches only messages outside any topic.
+
+Every topic agent is checked at startup with the same rules as `falcon enqueue` (valid name, `agent.toml`, `AGENTS.md`, `mcp` settings). A broken agent stops `falcon telegram` with an error before it polls; it never answers in chat with that error.
+
+Obtain the bot token from keytwig, not from configuration or source files:
+
+```sh
+keytwig run -k FALCON_TELEGRAM_TOKEN=FALCON_TELEGRAM_BOT_TOKEN -- falcon telegram
+```
+
+Use the dedicated bot's keytwig entry. Falcon removes the token from its environment before starting threads and workers. One `falcon telegram` runs per database; a second one exits with an error.
+
+## Delivery
+
+- Each routed message is saved in `telegram_inbox` in the same transaction that advances the polling offset, so a message is neither lost nor run twice. The answer is saved before it is sent: a failed send never reruns the worker.
+- Answers longer than 4,096 characters, Telegram's limit for one message, are sent as several messages, split after a newline or a space where possible.
+- An empty answer is reported in chat as "the agent returned an empty answer".
+- When Telegram refuses an answer for good (HTTP 400, 403 and similar), Falcon writes the reason to stderr and drops that answer. Other topics keep working.
+- Network errors, 5xx and 429 are retried with a growing wait (from 250 ms up to one minute, or Telegram's `retry_after`). After 20 failed attempts the answer is dropped and reported on stderr.
+- `getUpdates` errors are retried the same way. Only an invalid token (401) stops the bot.
+- Turns of different topics run in parallel, up to `max_parallel_turns`. Messages of the same topic run one after the other.
+- Worker errors and CLI output go only to Falcon's stderr. The chat gets a short notice that the agent could not answer.
+- On SIGTERM or Ctrl-C, running turns are marked `failed` and the process exits. On Linux the supervisor stops their workers at once; elsewhere at the worker timeout. The next start tells the user that the turn was interrupted. Running the turn again is ticket 28.
+
+## Live preview
+
+While Claude Code or Codex writes, Falcon shows the partial text at most once per second. Private chats use `sendMessageDraft`; groups and forum topics send one preview message and edit it, then the final answer replaces the preview. Preview failures are logged and do not stop the turn.
+
+## Testing
+
+`falcon telegram --once` polls once without waiting, runs the received turns, delivers their answers and exits; undelivered answers wait for the next run. `--test-api-url http://127.0.0.1:PORT` points the bot at a fake Telegram server for integration tests; only loopback HTTP is accepted, and only through this flag. Do not use a real bot's token with a test endpoint.

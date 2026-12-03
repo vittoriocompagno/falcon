@@ -8,6 +8,10 @@ mod queue;
 mod routines;
 #[cfg(feature = "core")]
 mod supervisor;
+#[cfg(feature = "telegram")]
+mod telegram;
+#[cfg(feature = "telegram")]
+mod telegram_progress;
 #[cfg(feature = "core")]
 mod tokens;
 #[cfg(feature = "worker-agy")]
@@ -67,6 +71,8 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
+        #[cfg(feature = "telegram")]
+        [cmd, rest @ ..] if cmd == "telegram" => telegram::main(std::path::Path::new("."), rest),
         #[cfg(feature = "core")]
         [cmd] if cmd == "daemon" => queue::daemon(std::path::Path::new(".")),
         #[cfg(feature = "core")]
