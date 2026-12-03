@@ -98,10 +98,18 @@ pub(crate) fn run(
     let mut answer: Option<String> = None;
     let mut usage: Option<Totals> = None;
     match turn(&mut server, thread_id, &mut answer, &mut usage) {
-        Ok(error) => {
+        Ok(Some(failure)) if failure.quota => Ok(Response {
+            // A quota refusal may come before any work, so usage can be absent.
+            text: answer.unwrap_or_default(),
+            model: Some(resolved_model.to_owned()),
+            error: Some(failure.message),
+            usage: usage.map(ledger_usage).unwrap_or_default(),
+            quota_exhausted: true,
+        }),
+        Ok(failure) => {
+            let error = failure.map(|failure| failure.message);
             let totals = match (usage, &error) {
                 (Some(totals), _) => totals,
-                // A turn refused before any work (for example a quota limit) reports no usage.
                 (None, Some(error)) => return Err(error.clone().into()),
                 (None, None) => return Err("Codex completed without token usage".into()),
             };
@@ -114,6 +122,7 @@ pub(crate) fn run(
                 model: Some(resolved_model.to_owned()),
                 error,
                 usage: ledger_usage(totals),
+                quota_exhausted: false,
             })
         }
         // Tokens already reported were paid for: keep them even when the turn breaks.
@@ -123,19 +132,39 @@ pub(crate) fn run(
                 model: Some(resolved_model.to_owned()),
                 error: Some(error.to_string()),
                 usage: ledger_usage(totals),
+                quota_exhausted: false,
             }),
             None => Err(error),
         },
     }
 }
 
-/// Follows one turn until `turn/completed`; returns the turn error, if any.
+/// Why a Codex turn ended without completing.
+struct Failure {
+    message: String,
+    /// The subscription limit or a rate limit refused the turn.
+    quota: bool,
+}
+
+/// Quota signals in `codexErrorInfo` (app-server schema of codex-cli 0.173.0):
+/// `usageLimitExceeded`, `rateLimitExceeded`, or any variant carrying HTTP 429.
+fn is_quota(info: &Value) -> bool {
+    match info {
+        Value::String(kind) => matches!(kind.as_str(), "usageLimitExceeded" | "rateLimitExceeded"),
+        Value::Object(variants) => variants
+            .values()
+            .any(|detail| detail["httpStatusCode"] == 429),
+        _ => false,
+    }
+}
+
+/// Follows one turn until `turn/completed`; returns the turn failure, if any.
 fn turn(
     server: &mut Supervised,
     thread_id: &str,
     answer: &mut Option<String>,
     usage: &mut Option<Totals>,
-) -> Result<Option<String>> {
+) -> Result<Option<Failure>> {
     let mut turn_id: Option<String> = None;
     loop {
         let event = next(server)?;
@@ -183,8 +212,10 @@ fn turn(
                 if turn_id.as_deref() != p["turn"]["id"].as_str() {
                     return Err("Codex turn id mismatch".into());
                 }
-                return Ok((p["turn"]["status"] != "completed")
-                    .then(|| format!("Codex turn failed: {}", p["turn"]["error"])));
+                return Ok((p["turn"]["status"] != "completed").then(|| Failure {
+                    message: format!("Codex turn failed: {}", p["turn"]["error"]),
+                    quota: is_quota(&p["turn"]["error"]["codexErrorInfo"]),
+                }));
             }
             _ => {}
         }

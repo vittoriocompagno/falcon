@@ -67,11 +67,13 @@ pub(crate) fn run(
         let _ = stdin.write_all(prompt.as_bytes());
     });
     let mut result = None;
+    let mut limit_reached = false;
     while let Some(line) = worker.next_line()? {
         if line.trim().is_empty() {
             continue;
         }
         let event: serde_json::Value = serde_json::from_str(&line)?;
+        limit_reached |= is_limit_event(&event);
         if event.get("type").and_then(|v| v.as_str()) == Some("result") {
             if result.is_some() {
                 return Err("Claude emitted multiple result events".into());
@@ -115,6 +117,7 @@ pub(crate) fn run(
     Ok(Response {
         text: result.result,
         model: None,
+        quota_exhausted: limit_reached && error.is_some(),
         error,
         usage: vec![LedgerUsage {
             input,
@@ -125,4 +128,18 @@ pub(crate) fn run(
             input_interpreted: false,
         }],
     })
+}
+
+/// Subscription limit signals in Claude Code's stream-json (seen in 2.1.335): a
+/// `rate_limit_event` whose status is `rejected`, or a synthetic assistant message
+/// tagged `error: "rate_limit"` or `"billing_error"`.
+fn is_limit_event(event: &serde_json::Value) -> bool {
+    match event.get("type").and_then(|v| v.as_str()) {
+        Some("rate_limit_event") => event["rate_limit_info"]["status"] == "rejected",
+        Some("assistant") => matches!(
+            event.get("error").and_then(|v| v.as_str()),
+            Some("rate_limit" | "billing_error")
+        ),
+        _ => false,
+    }
 }

@@ -63,22 +63,41 @@ pub(crate) fn enqueue(root: &Path, agent: &str, prompt: &str) -> Result<i64> {
     Ok(db.last_insert_rowid())
 }
 
+/// One line per task: the worker of its latest turn and the workers it left because
+/// their quota was exhausted.
 pub(crate) fn status(root: &Path) -> Result<String> {
     let (db, _) = database(root)?;
-    let mut q = db.prepare("SELECT id,agent,status,attempts FROM tasks ORDER BY id")?;
+    let mut q = db.prepare(
+        "SELECT t.id, t.agent, t.status, t.attempts,
+           (SELECT worker || '/' || model FROM turns
+              WHERE task_id = t.id AND superseded = 0 AND worker IS NOT NULL
+              ORDER BY id DESC LIMIT 1),
+           (SELECT group_concat(worker || '/' || model || ' quota', ', ') FROM
+              (SELECT worker, model FROM turns
+                 WHERE task_id = t.id AND superseded = 0 AND quota_exhausted = 1
+                 ORDER BY id))
+         FROM tasks t ORDER BY t.id",
+    )?;
     let rows = q.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
         ))
     })?;
-    let mut out = String::from("task\tagent\tstatus\tattempts\n");
+    let mut out = String::from("task\tagent\tstatus\tattempts\tworker\tfailover\n");
     use std::fmt::Write;
     for row in rows {
-        let (id, agent, state, attempts) = row?;
-        writeln!(out, "{id}\t{agent}\t{state}\t{attempts}")?;
+        let (id, agent, state, attempts, worker, failover) = row?;
+        let worker = worker.as_deref().unwrap_or("-");
+        let failover = failover.as_deref().unwrap_or("-");
+        writeln!(
+            out,
+            "{id}\t{agent}\t{state}\t{attempts}\t{worker}\t{failover}"
+        )?;
     }
     Ok(out)
 }
@@ -123,7 +142,7 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
                     }
                 }
             });
-            let result = crate::core::run_worker(root, &agent, &prompt);
+            let chain = crate::core::run_worker(root, &agent, &prompt);
             let _ = stop.send(());
             let _ = heartbeat.join();
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -133,24 +152,22 @@ pub(crate) fn daemon(root: &Path) -> Result<()> {
                 params![id, owner],
                 |r| r.get(0),
             )?;
-            match result {
-                Ok(result) => {
-                    crate::core::save_response(&tx, id, &prompt, &agent, &result, owned != 1)?;
-                    if owned == 1 {
-                        tx.execute(
-                            "UPDATE tasks SET lease_owner=NULL,lease_until=NULL WHERE id=?1",
-                            [id],
-                        )?;
-                    } else {
-                        eprintln!("task {id}: completed attempt lost its lease; usage saved");
-                    }
-                }
-                Err(error) => {
-                    eprintln!("task {id}: {error}");
-                    if owned == 1 {
-                        tx.execute("UPDATE tasks SET status='failed',lease_owner=NULL,lease_until=NULL WHERE id=?1",[id])?;
-                    }
-                }
+            for result in &chain.results {
+                crate::core::save_response(&tx, id, &prompt, &agent, result, owned != 1)?;
+            }
+            if owned != 1 {
+                eprintln!("task {id}: attempt lost its lease; usage saved");
+            } else if let Some(error) = &chain.error {
+                eprintln!("task {id}: {error}");
+                tx.execute(
+                    "UPDATE tasks SET status='failed',lease_owner=NULL,lease_until=NULL WHERE id=?1",
+                    [id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE tasks SET lease_owner=NULL,lease_until=NULL WHERE id=?1",
+                    [id],
+                )?;
             }
             tx.commit()?;
         } else {

@@ -38,7 +38,8 @@ pub(crate) fn run(
     command.args(["-p", &task, "--output-format", "stream-json"]);
     command
         .args(["--print-timeout", &format!("{}s", print_timeout(timeout))])
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
     if model != "default" {
         command.args(["--model", model]);
     }
@@ -112,7 +113,18 @@ pub(crate) fn run(
     if response.is_none() && errors.is_empty() {
         errors.push("agy did not report a final result".to_owned());
     }
+    let quota_exhausted = response.is_none() && reports_quota(&output.stderr);
     let error = (!errors.is_empty()).then(|| errors.join("; "));
+    if steps.is_empty() && quota_exhausted {
+        // Refused before any work: nothing to count, the next worker may take over.
+        return Ok(Response {
+            text: String::new(),
+            model: None,
+            usage: Vec::new(),
+            error: Some(error.unwrap_or_else(|| "agy quota exhausted".into())),
+            quota_exhausted,
+        });
+    }
     if steps.is_empty() {
         return Err(error
             .unwrap_or_else(|| "agy did not report per-step usage".into())
@@ -123,6 +135,7 @@ pub(crate) fn run(
         model: None,
         usage: ledger_usage(model, steps.into_values().collect()),
         error,
+        quota_exhausted,
     })
 }
 
@@ -191,4 +204,17 @@ fn ledger_usage(model: &str, steps: Vec<Step>) -> Vec<Usage> {
 /// agy gets a shorter own timeout so it can stop cleanly before the supervisor kills it.
 fn print_timeout(timeout: u64) -> u64 {
     timeout.saturating_sub((timeout / 10).clamp(1, 30)).max(1)
+}
+
+/// agy 1.5.23 reports an exhausted subscription on stderr as
+/// `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,...}`.
+fn reports_quota(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("AGY_ERROR:")
+            .and_then(|json| serde_json::from_str::<Value>(json.trim()).ok())
+            .is_some_and(|error| {
+                error["status"] == "RESOURCE_EXHAUSTED" || error["error_code"] == 429
+            })
+    })
 }

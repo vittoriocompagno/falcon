@@ -20,8 +20,9 @@ fn default_timeout() -> u64 {
     120
 }
 
+/// One subscription an agent can run on: which CLI and model.
 #[derive(Deserialize)]
-struct Agent {
+struct WorkerSpec {
     worker: String,
     model: String,
     response_file: Option<PathBuf>,
@@ -30,34 +31,108 @@ struct Agent {
     binary: Option<PathBuf>,
 }
 
+/// `agent.toml`: the primary worker at top level, then `[[failover]]` entries tried
+/// in order when the previous worker reports an exhausted quota.
+#[derive(Deserialize)]
+struct Agent {
+    #[serde(flatten)]
+    primary: WorkerSpec,
+    #[serde(default)]
+    failover: Vec<WorkerSpec>,
+}
+
+impl Agent {
+    fn chain(&self) -> impl Iterator<Item = &WorkerSpec> {
+        std::iter::once(&self.primary).chain(&self.failover)
+    }
+}
+
+/// Every worker run for one task attempt, in order, and the error that stopped the
+/// chain before a worker could answer, if any.
+pub(crate) struct Chain {
+    pub results: Vec<WorkerResult>,
+    pub error: Option<Box<dyn Error>>,
+}
+
 pub(crate) struct WorkerResult {
     pub worker: String,
     pub model: String,
     pub response: Response,
 }
 
-pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Result<WorkerResult> {
-    let mut parts = Path::new(agent_name).components();
-    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
-        return Err("agent name must be a single path component".into());
+pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str) -> Chain {
+    let loaded: Result<(PathBuf, String, Agent, u64)> = (|| {
+        let mut parts = Path::new(agent_name).components();
+        if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+            return Err("agent name must be a single path component".into());
+        }
+        let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
+        let dir = root.join(config.agents_dir).join(agent_name);
+        let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
+        let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
+        Ok((dir, instructions, agent, config.worker_timeout_seconds))
+    })();
+    match loaded {
+        Ok((dir, instructions, agent, timeout)) => {
+            run_chain(&agent, root, &dir, &instructions, prompt, timeout)
+        }
+        Err(error) => Chain {
+            results: Vec::new(),
+            error: Some(error),
+        },
     }
-    let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
-    let dir = root.join(config.agents_dir).join(agent_name);
-    let instructions = fs::read_to_string(dir.join("AGENTS.md"))?;
-    let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
-    let response = invoke(
-        &agent,
-        root,
-        &dir,
-        &instructions,
-        prompt,
-        config.worker_timeout_seconds,
-    )?;
-    Ok(WorkerResult {
-        worker: agent.worker,
-        model: agent.model,
-        response,
-    })
+}
+
+/// Runs the agent's workers in order. A worker that reports an exhausted quota hands
+/// the same prompt to the next one; any other outcome ends the chain.
+fn run_chain(
+    agent: &Agent,
+    root: &Path,
+    dir: &Path,
+    instructions: &str,
+    prompt: &str,
+    timeout: u64,
+) -> Chain {
+    let mut results: Vec<WorkerResult> = Vec::new();
+    let mut workers = agent.chain().peekable();
+    while let Some(spec) = workers.next() {
+        if let Some(last) = results.last() {
+            eprintln!(
+                "falcon: {}/{} is out of quota, switching to {}/{}",
+                last.worker, last.model, spec.worker, spec.model
+            );
+        }
+        match invoke(spec, root, dir, instructions, prompt, timeout) {
+            Ok(response) => {
+                let quota = response.quota_exhausted;
+                results.push(WorkerResult {
+                    worker: spec.worker.clone(),
+                    model: spec.model.clone(),
+                    response,
+                });
+                if !quota {
+                    break;
+                }
+                if workers.peek().is_none() {
+                    let last = &mut results.last_mut().expect("just pushed").response;
+                    last.error = Some(format!(
+                        "every worker is out of quota (last: {})",
+                        last.error.as_deref().unwrap_or("quota exhausted")
+                    ));
+                }
+            }
+            Err(error) => {
+                return Chain {
+                    results,
+                    error: Some(error),
+                };
+            }
+        }
+    }
+    Chain {
+        results,
+        error: None,
+    }
 }
 
 pub(crate) struct Response {
@@ -65,6 +140,9 @@ pub(crate) struct Response {
     pub model: Option<String>,
     pub usage: Vec<Usage>,
     pub error: Option<String>,
+    /// The worker refused the turn because the subscription quota or rate limit is
+    /// exhausted; the task may move to the next worker in `agent.toml`.
+    pub quota_exhausted: bool,
 }
 
 pub(crate) struct Usage {
@@ -87,8 +165,8 @@ pub(crate) fn save_response(
 ) -> rusqlite::Result<()> {
     let response = &result.response;
     tx.execute(
-        "INSERT INTO turns (task_id, prompt, response, superseded) VALUES (?1, ?2, ?3, ?4)",
-        params![task_id, prompt, response.text, superseded],
+        "INSERT INTO turns (task_id, prompt, response, superseded, worker, model, quota_exhausted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![task_id, prompt, response.text, superseded, result.worker, response.model.as_deref().unwrap_or(&result.model), response.quota_exhausted],
     )?;
     let turn_id = tx.last_insert_rowid();
     for usage in &response.usage {
@@ -174,6 +252,23 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
             [],
         )?;
     }
+    for (name, definition) in [
+        ("worker", "TEXT"),
+        ("model", "TEXT"),
+        ("quota_exhausted", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let exists = {
+            let mut stmt = tx.prepare("PRAGMA table_info(turns)")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            names
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .any(|column| column == name)
+        };
+        if !exists {
+            tx.execute_batch(&format!("ALTER TABLE turns ADD COLUMN {name} {definition}"))?;
+        }
+    }
     tx.commit()?;
     Ok((db, path))
 }
@@ -193,30 +288,19 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
         params![agent_name, prompt],
     )?;
     let task_id = db.last_insert_rowid();
-    let result = match invoke(
+    let chain = run_chain(
         &agent,
         root,
         &agent_dir,
         &instructions,
         prompt,
         config.worker_timeout_seconds,
-    ) {
-        Ok(response) => WorkerResult {
-            worker: agent.worker,
-            model: agent.model,
-            response,
-        },
-        Err(error) => {
-            db.execute(
-                "UPDATE tasks SET status = 'failed' WHERE id = ?1",
-                [task_id],
-            )?;
-            return Err(error);
-        }
-    };
+    );
     let saved: Result<()> = (|| {
         let tx = db.transaction()?;
-        save_response(&tx, task_id, prompt, agent_name, &result, false)?;
+        for result in &chain.results {
+            save_response(&tx, task_id, prompt, agent_name, result, false)?;
+        }
         tx.commit()?;
         Ok(())
     })();
@@ -227,14 +311,26 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
         )?;
         return Err(error);
     }
-    if let Some(error) = result.response.error {
+    if let Some(error) = chain.error {
+        db.execute(
+            "UPDATE tasks SET status = 'failed' WHERE id = ?1",
+            [task_id],
+        )?;
+        return Err(error);
+    }
+    let last = chain
+        .results
+        .into_iter()
+        .last()
+        .ok_or("agent has no worker")?;
+    if let Some(error) = last.response.error {
         return Err(error.into());
     }
-    Ok(result.response.text)
+    Ok(last.response.text)
 }
 
 fn invoke(
-    agent: &Agent,
+    agent: &WorkerSpec,
     root: &Path,
     dir: &Path,
     instructions: &str,

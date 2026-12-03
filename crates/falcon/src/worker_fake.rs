@@ -13,6 +13,8 @@ struct Fixture {
     output: i64,
     #[serde(default)]
     delay_ms: u64,
+    #[serde(default)]
+    quota_exhausted: bool,
 }
 
 pub(crate) fn run(
@@ -36,7 +38,10 @@ pub(crate) fn run(
     Ok(Response {
         text: fixture.response,
         model: None,
-        error: None,
+        error: fixture
+            .quota_exhausted
+            .then(|| "fake worker quota exhausted".to_owned()),
+        quota_exhausted: fixture.quota_exhausted,
         usage: vec![Usage {
             input: fixture.input,
             cache_read: fixture.cache_read,
