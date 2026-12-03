@@ -14,7 +14,8 @@ fn fixture(fallback: &str) -> tempfile::TempDir {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.path().join("falcon.toml"),
-        "database='falcon.db'\nagents_dir='agents'\nmcp=true\nworker_timeout_seconds=10\n",
+        // agy failovers run only unconfined (keyring sign-in), so the sandbox is off.
+        "database='falcon.db'\nagents_dir='agents'\nmcp=true\nworker_timeout_seconds=10\n[sandbox]\nmode='off'\n",
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();

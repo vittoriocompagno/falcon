@@ -14,10 +14,11 @@ pub(crate) fn run(
     instructions: &str,
     prompt: &str,
     timeout: u64,
+    sandbox: Option<&crate::sandbox::Policy>,
 ) -> Result<Response, Box<dyn Error>> {
     let task = format!("Agent instructions:\n{instructions}\n\nUser request:\n{prompt}");
     let mut command =
-        crate::supervisor::command(binary.unwrap_or_else(|| Path::new("agy")), timeout)?;
+        crate::supervisor::command(binary.unwrap_or_else(|| Path::new("agy")), timeout, sandbox)?;
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
         if upper.ends_with("_API_KEY")

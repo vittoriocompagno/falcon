@@ -8,10 +8,25 @@ mod core;
 mod delegation;
 #[cfg(feature = "mcp")]
 mod mcp;
+#[cfg(all(
+    feature = "mcp",
+    any(
+        feature = "worker-claude",
+        feature = "worker-codex",
+        feature = "worker-agy"
+    )
+))]
+mod mcp_broker;
 #[cfg(feature = "core")]
 mod queue;
 #[cfg(feature = "core")]
 mod routines;
+#[cfg(any(
+    feature = "worker-claude",
+    feature = "worker-codex",
+    feature = "worker-agy"
+))]
+mod sandbox;
 #[cfg(feature = "sites")]
 mod sites;
 #[cfg(feature = "core")]
@@ -70,6 +85,15 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, rest @ ..] if cmd == "__supervise" => supervisor::run(rest),
         #[cfg(feature = "mcp")]
         [cmd, rest @ ..] if cmd == "__mcp" => mcp::run(rest),
+        #[cfg(all(
+            feature = "mcp",
+            any(
+                feature = "worker-claude",
+                feature = "worker-codex",
+                feature = "worker-agy"
+            )
+        ))]
+        [cmd, rest @ ..] if cmd == "__mcp-relay" => mcp_broker::relay(rest),
         [arg] if arg == "--version" || arg == "-V" => {
             println!("falcon {}", env!("CARGO_PKG_VERSION"));
             Ok(())

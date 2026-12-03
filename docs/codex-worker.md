@@ -7,7 +7,7 @@ worker = "codex"
 model = "your-codex-model"
 ```
 
-`falcon run` starts the official `codex app-server` on stdio and uses the existing Codex login. The worker selects the official `openai` model provider and removes API key and base URL environment overrides for this process. Other user configuration remains active. `AGENTS.md` is sent as `developerInstructions`; Falcon does not copy it into a Codex configuration directory. The thread is ephemeral, starts in the Falcon working directory, uses a read-only sandbox and declines approval requests.
+`falcon run` starts the official `codex app-server` on stdio and uses the existing Codex login. The worker selects the official `openai` model provider and removes API key and base URL environment overrides for this process. Other user configuration remains active. `AGENTS.md` is sent as `developerInstructions`; Falcon does not copy it into a Codex configuration directory. The thread is ephemeral, starts in the Falcon working directory (the sandbox work directory when the sandbox is on), uses a read-only sandbox and declines approval requests.
 
 The optional `command` path in `agent.toml` selects a Codex-compatible executable, mainly for offline protocol fixtures. Configuration and its executable are trusted local input. The default is `codex` on PATH.
 

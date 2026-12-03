@@ -47,7 +47,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"zebra","usage":{"inpu
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "zebra");
-    let args = fs::read_to_string(root.path().join("arguments.txt")).unwrap();
+    let args = fs::read_to_string(root.path().join("work/tester/arguments.txt")).unwrap();
     assert!(args.contains("Reply with the word zebra."));
     assert!(args.contains("--system-prompt\n"));
     assert!(args.contains("--strict-mcp-config\n"));
@@ -58,7 +58,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"zebra","usage":{"inpu
             .any(|arg| arg == "--dangerously-skip-permissions")
     );
     assert_eq!(
-        fs::read_to_string(root.path().join("prompt.txt")).unwrap(),
+        fs::read_to_string(root.path().join("work/tester/prompt.txt")).unwrap(),
         "--dangerously-skip-permissions"
     );
     let db = Connection::open(root.path().join("falcon.db")).unwrap();
@@ -334,9 +334,17 @@ fn run_with_limit(
 
 #[cfg(unix)]
 fn kill_pidfile(root: &std::path::Path) {
-    if let Ok(pid) = fs::read_to_string(root.join("escaped.pid")) {
-        let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+    // A sandboxed worker writes the pid of its own PID namespace: kill only a
+    // process that is really one of the fixture's sleepers.
+    if let Ok(pid) = fs::read_to_string(root.join("work/tester/escaped.pid")) {
+        let cmdline = fs::read(format!("/proc/{}/cmdline", pid.trim())).unwrap_or_default();
+        if String::from_utf8_lossy(&cmdline).contains("sleep") {
+            let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+        }
     }
+    let _ = Command::new("pkill")
+        .args(["-9", "-f", "sleep 61.4207|time.sleep\\(60\\)"])
+        .status();
 }
 
 #[cfg(unix)]
@@ -386,7 +394,7 @@ fn group_members_left_after_a_normal_exit_are_stopped() {
     let root = claude_fixture(
         r##"#!/bin/sh
 cat >/dev/null
-sleep 60 >/dev/null 2>&1 &
+sleep 61.4207 >/dev/null 2>&1 &
 echo $! > escaped.pid
 printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}'
 "##,
@@ -398,19 +406,15 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let pid = fs::read_to_string(root.path().join("escaped.pid")).unwrap();
+    // Found by its command line: inside a sandbox with its own PID namespace the
+    // pid the worker saw means nothing out here.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     let mut alive = true;
     while alive && std::time::Instant::now() < deadline {
-        alive = Command::new("ps")
-            .args(["-o", "stat=", "-p", pid.trim()])
+        alive = Command::new("pgrep")
+            .args(["-f", "sleep 61.4207"])
             .output()
-            .map(|out| {
-                out.status.success()
-                    && !String::from_utf8_lossy(&out.stdout)
-                        .trim_start()
-                        .starts_with('Z')
-            })
+            .map(|out| out.status.success())
             .unwrap_or(false);
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

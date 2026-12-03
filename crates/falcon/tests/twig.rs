@@ -32,17 +32,20 @@ msg=read(); send({'id':msg['id'],'result':{}})
 msg=read()
 msg=read(); send({'id':msg['id'],'result':{'thread':{'id':'t1'},'model':'m'}})
 msg=read(); prompt=msg['params']['input'][0]['text']
-open(os.path.join(here,'prompt.txt'),'w').write(prompt)
+open('prompt.txt','w').write(prompt)
 report={'env':{k:os.environ.get(k) for k in ['FALCON_TWIG_TEST_A','FALCON_TWIG_TEST_B','KEYTWIG_HOME','KEYTWIG_RUNTIME_DIR']}}
 if PROBE:
     vault=os.path.join(here,'vault')
     home=os.environ.get('KEYTWIG_HOME','')
-    report['keytwig_ls']=subprocess.run(['keytwig','ls'],capture_output=True).returncode!=0 and 'failed' or 'succeeded'
+    try:
+        report['keytwig_ls']=subprocess.run(['keytwig','ls'],capture_output=True).returncode!=0 and 'failed' or 'succeeded'
+    except OSError:
+        report['keytwig_ls']='failed'
     report['identity_readable']=readable(os.path.join(home,'identity.txt'))
     report['vault_readable']=readable(os.path.join(home,'vault.json'))
     report['vault_path_in_env']=any(vault in v for v in os.environ.values())
 report.update({'env.'+k:v for k,v in report.pop('env').items()})
-open(os.path.join(here,'worker.txt'),'w').write(''.join('%s=%s\n'%(k,'<unset>' if v is None else v) for k,v in report.items()))
+open('worker.txt','w').write(''.join('%s=%s\n'%(k,'<unset>' if v is None else v) for k,v in report.items()))
 send({'id':msg['id'],'result':{'turn':{'id':'u1'}}})
 send({'method':'item/completed','params':{'threadId':'t1','turnId':'u1','item':{'type':'agentMessage','text':'OK','phase':'final_answer'}}})
 send({'method':'thread/tokenUsage/updated','params':{'threadId':'t1','turnId':'u1','tokenUsage':{'total':{'inputTokens':10,'cachedInputTokens':0,'cacheWriteInputTokens':0,'outputTokens':1}}}})
@@ -185,8 +188,12 @@ fn run(root: &Path) -> Output {
         .unwrap()
 }
 
+/// A file in the root, or for the worker's reports in its working directory
+/// (`work/` inside the sandbox).
 fn read(root: &Path, name: &str) -> String {
-    fs::read_to_string(root.join(name)).unwrap_or_default()
+    fs::read_to_string(root.join("work/tester").join(name))
+        .or_else(|_| fs::read_to_string(root.join(name)))
+        .unwrap_or_default()
 }
 
 /// One line of the fake worker's `key=value` report.

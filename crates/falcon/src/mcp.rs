@@ -49,6 +49,10 @@ pub(crate) struct Context {
     pub(crate) agent: String,
     /// The task the session works on, when the worker passed `--task`.
     pub(crate) task: Option<i64>,
+    /// Where the worker's files are: the sandbox's working directory, else the
+    /// root. Tools that read the worker's files resolve paths here.
+    #[cfg_attr(not(feature = "sites"), allow(dead_code))]
+    pub(crate) workdir: PathBuf,
     skills: Option<PathBuf>,
     output_root: PathBuf,
     output_dir: PathBuf,
@@ -109,20 +113,32 @@ fn string_args(names: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":names})
 }
 
-/// Runs the server for `--root <dir> --agent <name> [--task <id>]` until stdin closes.
+/// Runs the server for `--root <dir> --agent <name> [--task <id>] [--workdir
+/// <dir>]` until stdin closes.
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    const USAGE: &str = "usage: falcon __mcp --root <dir> --agent <name> [--task <id>]";
-    let (root, agent, task) = match args {
-        [r, root, a, agent] if r == "--root" && a == "--agent" => (Path::new(root), agent, None),
-        [r, root, a, agent, t, task] if r == "--root" && a == "--agent" && t == "--task" => (
-            Path::new(root),
-            agent,
-            Some(task.parse::<i64>().map_err(|_| USAGE)?),
-        ),
+    const USAGE: &str =
+        "usage: falcon __mcp --root <dir> --agent <name> [--task <id>] [--workdir <dir>]";
+    let (root, agent, rest) = match args {
+        [r, root, a, agent, rest @ ..] if r == "--root" && a == "--agent" => {
+            (Path::new(root), agent, rest)
+        }
         _ => return Err(USAGE.into()),
     };
+    let (mut task, mut workdir) = (None, None);
+    for pair in rest.chunks(2) {
+        match pair {
+            [t, id] if t == "--task" && task.is_none() => {
+                task = Some(id.parse::<i64>().map_err(|_| USAGE)?)
+            }
+            [w, dir] if w == "--workdir" && workdir.is_none() => {
+                workdir = Some(Path::new(dir).canonicalize()?)
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
     crate::core::single_component(agent)?;
     let root = root.canonicalize()?;
+    let workdir = workdir.unwrap_or_else(|| root.clone());
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
     crate::core::check_output_cap(config.mcp_output_cap_tokens)?;
     let output_root = root.join(OUTPUT_DIR);
@@ -141,6 +157,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             root: root.to_path_buf(),
             agent: agent.clone(),
             task,
+            workdir,
             skills: config.skills_dir.map(|dir| resolve(&root, &dir)),
             output_root: output_root.clone(),
             output_dir: output_dir.clone(),

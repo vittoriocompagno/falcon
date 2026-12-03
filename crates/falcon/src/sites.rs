@@ -124,7 +124,7 @@ fn site_dir(root: &Path, dir: &str) -> Result<PathBuf, String> {
         .all(|c| matches!(c, Component::Normal(_)));
     if dir.is_empty() || !plain || relative.components().next().is_none() {
         return Err(format!(
-            "dir {dir:?} must be a subfolder inside the Falcon root, like \"site\""
+            "dir {dir:?} must be a subfolder of your working directory, like \"site\""
         ));
     }
     let mut path = root.to_path_buf();
@@ -222,7 +222,9 @@ fn publish(context: &Context, arguments: &Value) -> Outcome {
         ),
     };
     let settings = settings(&context.root)?;
-    let path = site_dir(&context.root, dir)?;
+    // The worker's files: a sandboxed worker's working directory, never the
+    // Falcon root it cannot see.
+    let path = site_dir(&context.workdir, dir)?;
     let files = site_files(&path, &settings)?;
     let bytes: u64 = files.iter().map(|(_, size)| size).sum();
     let project = settings.project.as_deref().unwrap_or_else(|| {

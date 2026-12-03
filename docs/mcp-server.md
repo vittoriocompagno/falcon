@@ -37,7 +37,7 @@ With the `websearch` feature the server adds `web_search(query)`, always listed,
 
 By default `web_open` refuses loopback, private, link-local, shared, multicast, documentation and reserved addresses, IPv4 and IPv6 alike, including other IPv4 spellings (`2130706433`, `0x7f.1`) and IPv4 inside IPv6 (`::ffff:127.0.0.1`, NAT64, 6to4). It checks the URL's host, every address a name resolves to (the connection uses only addresses that passed) and every redirect target, and bypasses proxies. `web_open_allow_private = true` turns the filter off. `web_search` is not filtered: it only talks to the configured providers, so a local SearXNG keeps working.
 
-Known limit: the Tavily key is injected into the worker's environment (`tavily_api_key_env`), so a worker can read it. Closing this needs the sandbox and broker of ticket 15.
+With the sandbox on, the Tavily key variable (`tavily_api_key_env`) is removed from the worker's environment and only the MCP server, which runs on the host behind a socket, reads it (see [sandbox.md](sandbox.md)). With `[sandbox] mode = "off"` the worker inherits it.
 
 ```toml
 [websearch]

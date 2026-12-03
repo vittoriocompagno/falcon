@@ -12,7 +12,7 @@ fn agy_turn_records_each_usage_step_and_passes_agent_instructions() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.join("falcon.toml"),
-        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+        "database = 'falcon.db'\nagents_dir = 'agents'\n\n[sandbox]\nmode = 'off'\n",
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "TEST-INSTRUCTIONS-MARKER").unwrap();
@@ -75,7 +75,7 @@ fn missing_step_usage_does_not_invent_ledger_data() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.join("falcon.toml"),
-        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+        "database = 'falcon.db'\nagents_dir = 'agents'\n\n[sandbox]\nmode = 'off'\n",
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
@@ -118,7 +118,7 @@ fn failed_turn_preserves_usage_already_reported() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.join("falcon.toml"),
-        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+        "database = 'falcon.db'\nagents_dir = 'agents'\n\n[sandbox]\nmode = 'off'\n",
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
@@ -172,7 +172,7 @@ fn daemon_preserves_failed_worker_steps_and_unknown_cache_in_report() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.join("falcon.toml"),
-        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+        "database = 'falcon.db'\nagents_dir = 'agents'\n\n[sandbox]\nmode = 'off'\n",
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
@@ -250,7 +250,7 @@ fn agy_does_not_inherit_paid_provider_credentials() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.join("falcon.toml"),
-        "database='falcon.db'\nagents_dir='agents'\n",
+        "database='falcon.db'\nagents_dir='agents'\n[sandbox]\nmode='off'\n",
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
@@ -296,7 +296,7 @@ fn agy_turn(model: &str, events: &[&str], timeout: u64) -> (bool, String, Vec<Ro
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.join("falcon.toml"),
-        format!("database='falcon.db'\nagents_dir='agents'\nworker_timeout_seconds={timeout}\n"),
+        format!("database='falcon.db'\nagents_dir='agents'\nworker_timeout_seconds={timeout}\n[sandbox]\nmode='off'\n"),
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();

@@ -33,13 +33,31 @@ const PARENT_CHECK: Duration = Duration::from_millis(500);
     feature = "worker-codex",
     feature = "worker-agy"
 ))]
-pub(crate) fn command(program: &Path, timeout: u64) -> Result<Command, Box<dyn Error>> {
+pub(crate) fn command(
+    program: &Path,
+    timeout: u64,
+    sandbox: Option<&crate::sandbox::Policy>,
+) -> Result<Command, Box<dyn Error>> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("__supervise")
         .arg(std::process::id().to_string())
         .arg(timeout.to_string())
         .arg(program);
+    // The supervisor starts the worker inside the sandbox; without a policy the
+    // worker runs unconfined (`[sandbox] mode = "off"`).
+    match sandbox {
+        Some(policy) => {
+            // Secrets of Falcon's tools stay with the MCP server, outside.
+            for name in &policy.strip_env {
+                command.env_remove(name);
+            }
+            command
+                .env(crate::sandbox::POLICY_VAR, policy.encode()?)
+                .current_dir(&policy.workspace)
+        }
+        None => command.env_remove(crate::sandbox::POLICY_VAR),
+    };
     #[cfg(unix)]
     command.process_group(0);
     Ok(command)
@@ -436,6 +454,9 @@ fn kill_group_of(child: &Child) {
     let _ = child;
 }
 
+/// Same name as `sandbox::POLICY_VAR`, also known to builds without workers.
+const SANDBOX_POLICY_VAR: &str = "FALCON_SANDBOX";
+
 pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     if args.len() < 3 {
         return Err("invalid supervisor arguments".into());
@@ -446,12 +467,59 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let parent: u32 = args[0].parse()?;
     let timeout: u64 = args[1].parse()?;
-    let worker = Command::new(&args[2])
-        .args(&args[3..])
+    // A sandboxed worker starts inside the policy Falcon passed; the variable
+    // itself never reaches the worker.
+    #[cfg(any(
+        feature = "worker-claude",
+        feature = "worker-codex",
+        feature = "worker-agy"
+    ))]
+    let policy = std::env::var(crate::sandbox::POLICY_VAR).ok();
+    #[cfg(not(any(
+        feature = "worker-claude",
+        feature = "worker-codex",
+        feature = "worker-agy"
+    )))]
+    let policy: Option<String> = None;
+    let (mut command, temp, ruleset): (
+        Command,
+        Option<std::path::PathBuf>,
+        Option<std::os::fd::OwnedFd>,
+    ) = match policy {
+        #[cfg(any(
+            feature = "worker-claude",
+            feature = "worker-codex",
+            feature = "worker-agy"
+        ))]
+        Some(policy) => {
+            let prepared =
+                crate::sandbox::Policy::decode(&policy)?.command(&args[2], &args[3..])?;
+            (prepared.command, prepared.temp, prepared.keep)
+        }
+        #[cfg(not(any(
+            feature = "worker-claude",
+            feature = "worker-codex",
+            feature = "worker-agy"
+        )))]
+        Some(_) => unreachable!("no sandbox without command-line workers"),
+        None => {
+            let mut command = Command::new(&args[2]);
+            command.args(&args[3..]);
+            (command, None, None)
+        }
+    };
+    let worker = command
+        .env_remove(SANDBOX_POLICY_VAR)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
+    drop(ruleset);
+    let cleanup = move || {
+        if let Some(temp) = &temp {
+            let _ = std::fs::remove_dir_all(temp);
+        }
+    };
     // Block on the worker exit in a thread, so a finished worker is noticed at once
     // while this loop only wakes up to check the parent and the timeout.
     let (sender, exits) = std::sync::mpsc::channel();
@@ -464,7 +532,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     loop {
         let wait = PARENT_CHECK.min(limit.saturating_sub(start.elapsed()));
         match exits.recv_timeout(wait) {
-            Ok(status) => std::process::exit(status?.code().unwrap_or(1)),
+            Ok(status) => {
+                cleanup();
+                std::process::exit(status?.code().unwrap_or(1))
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("worker wait failed".into());
             }
@@ -475,6 +546,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         #[cfg(not(unix))]
         let parent_gone = false;
         if parent_gone || start.elapsed() >= limit {
+            cleanup();
             #[cfg(unix)]
             // SAFETY: the check above guarantees this group is the supervisor's own.
             unsafe {

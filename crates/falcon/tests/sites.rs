@@ -23,10 +23,21 @@ impl Server {
     }
 
     fn start_as(root: &Path, home: &Path, agent: &str) -> Server {
+        Server::start_with(root, home, agent, &[])
+    }
+
+    /// The server with extra arguments, such as `--workdir` for a sandboxed
+    /// worker.
+    fn start_in(root: &Path, home: &Path, extra: &[&std::ffi::OsStr]) -> Server {
+        Server::start_with(root, home, "publisher", extra)
+    }
+
+    fn start_with(root: &Path, home: &Path, agent: &str, extra: &[&std::ffi::OsStr]) -> Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_falcon"))
             .args(["__mcp", "--root"])
             .arg(root)
             .args(["--agent", agent])
+            .args(extra)
             .env("HOME", home)
             .env("FALCON_TEST_CF_TOKEN", "not-a-real-token")
             .stdin(Stdio::piped())
@@ -314,11 +325,11 @@ fn folders_outside_the_root_or_not_static_are_refused() {
     let mut server = Server::start(root.path(), home.path());
 
     for (dir, expected) in [
-        ("..", "inside the Falcon root"),
-        ("site/../..", "inside the Falcon root"),
-        ("/etc", "inside the Falcon root"),
-        ("", "inside the Falcon root"),
-        (".", "inside the Falcon root"),
+        ("..", "subfolder of your working directory"),
+        ("site/../..", "subfolder of your working directory"),
+        ("/etc", "subfolder of your working directory"),
+        ("", "subfolder of your working directory"),
+        (".", "subfolder of your working directory"),
         ("linked", "symlink"),
         ("withlink", "symlink"),
         ("secret", ".env"),
@@ -398,4 +409,31 @@ fn approval_is_used_once() {
     let (error, second) = server.publish(json!({"dir":"site","approval_id":1}));
     assert!(error, "{second}");
     assert!(second.contains("already used"), "{second}");
+}
+
+/// M15-5: for a sandboxed worker the site folder is looked up in its working
+/// directory, so `site_publish` neither sees nor names files of the Falcon root
+/// (agents, configuration) that the worker cannot see.
+#[test]
+fn sandboxed_worker_publishes_only_from_its_working_directory() {
+    let (root, home) = root("");
+    fs::create_dir_all(root.path().join("agents/other")).unwrap();
+    fs::write(root.path().join("agents/other/secret-plan.html"), "x").unwrap();
+    let work = root.path().join("work/publisher");
+    fs::create_dir_all(work.join("site")).unwrap();
+    fs::write(work.join("site/index.html"), "<h1>from work</h1>").unwrap();
+    let mut server = Server::start_in(
+        root.path(),
+        home.path(),
+        &["--workdir".as_ref(), work.as_os_str()],
+    );
+    for dir in ["agents", "agents/other"] {
+        let (error, text) = server.publish(json!({ "dir": dir }));
+        assert!(error, "{dir}: {text}");
+        assert!(!text.contains("secret-plan"), "{dir}: {text}");
+        assert!(text.contains("missing"), "{dir}: {text}");
+    }
+    let (error, text) = server.publish(json!({"dir":"site"}));
+    assert!(!error, "{text}");
+    assert!(text.contains("index.html"), "{text}");
 }
