@@ -14,9 +14,21 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  detect:
+    name: detect workspace
+    runs-on: ubuntu-latest
+    outputs:
+      cargo: ${{ steps.cargo.outputs.present }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: cargo
+        run: |
+          if [ -f Cargo.toml ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; fi
+
   check:
     name: fmt, clippy, test (${{ matrix.os }})
-    if: hashFiles('Cargo.toml') != ''
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +46,8 @@ jobs:
 
   features:
     name: each feature alone
-    if: hashFiles('Cargo.toml') != ''
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
