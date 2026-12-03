@@ -488,6 +488,17 @@ pub(crate) fn database(root: &Path) -> Result<(Connection, PathBuf)> {
 }
 
 pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String> {
+    run_observed(root, agent_name, prompt, &mut |_| {})
+}
+
+/// Like [`run`], and calls `started` with the task id once the task row exists, so
+/// a caller can mark the task failed if Falcon is stopped during the turn.
+pub(crate) fn run_observed(
+    root: &Path,
+    agent_name: &str,
+    prompt: &str,
+    started: &mut dyn FnMut(i64),
+) -> Result<String> {
     single_component(agent_name)?;
     let config = load_config(root)?;
     let agent_dir = root.join(&config.agents_dir).join(agent_name);
@@ -502,6 +513,7 @@ pub(crate) fn run(root: &Path, agent_name: &str, prompt: &str) -> Result<String>
         params![agent_name, prompt],
     )?;
     let task_id = db.last_insert_rowid();
+    started(task_id);
     let chain = run_chain(
         &agent,
         root,

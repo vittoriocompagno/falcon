@@ -205,6 +205,12 @@ fn turn(
         if p["threadId"].as_str() != Some(thread_id) {
             continue;
         }
+        #[cfg(feature = "telegram")]
+        if event["method"] == "item/agentMessage/delta"
+            && let Some(text) = p["delta"].as_str()
+        {
+            crate::telegram_progress::emit(text);
+        }
         match event["method"].as_str() {
             Some("item/completed")
                 if p["item"]["type"] == "agentMessage"
