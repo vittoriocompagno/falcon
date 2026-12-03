@@ -359,3 +359,43 @@ fn unknown_sites_settings_are_refused() {
     assert!(error, "{text}");
     assert!(text.contains("api_token"), "{text}");
 }
+
+/// D14-1. A file rewritten after the yes with the same name and size is a
+/// different site: the approval does not cover it.
+#[test]
+fn approval_does_not_cover_same_size_content() {
+    let (root, home) = root(
+        "[sites]\ncloudflare_account = 'example-account'\napi_token_env = 'FALCON_TEST_CF_TOKEN'\n",
+    );
+    let index = root.path().join("site/index.html");
+    let before = fs::read(&index).unwrap();
+    let mut server = Server::start(root.path(), home.path());
+    server.publish(json!({"dir":"site"}));
+    decide(root.path(), "approve", 1);
+    let mut after = before.clone();
+    after[0] ^= 1;
+    fs::write(&index, &after).unwrap();
+    assert_eq!(fs::metadata(&index).unwrap().len(), before.len() as u64);
+
+    let (error, text) = server.publish(json!({"dir":"site","approval_id":1}));
+
+    assert!(error, "{text}");
+    assert!(text.contains("changed after approval 1"), "{text}");
+}
+
+/// D14-3. One yes covers one action.
+#[test]
+fn approval_is_used_once() {
+    let (root, home) = root(
+        "[sites]\ncloudflare_account = 'example-account'\napi_token_env = 'FALCON_TEST_CF_TOKEN'\n",
+    );
+    let mut server = Server::start(root.path(), home.path());
+    server.publish(json!({"dir":"site"}));
+    decide(root.path(), "approve", 1);
+
+    let (_, first) = server.publish(json!({"dir":"site","approval_id":1}));
+    assert!(first.contains("not implemented"), "{first}");
+    let (error, second) = server.publish(json!({"dir":"site","approval_id":1}));
+    assert!(error, "{second}");
+    assert!(second.contains("already used"), "{second}");
+}

@@ -22,7 +22,7 @@ voice = []
 twig = ["core", "dep:serde_json"]
 sandbox = []
 tables = ["mcp"]
-sites = ["mcp"]
+sites = ["mcp", "dep:sha2"]
 
 [dependencies]
 rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
@@ -30,6 +30,7 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 toml = { version = "1.1", optional = true }
 serde_json = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
+sha2 = { version = "0.10", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 
 teloxide = { version = "0.17", default-features = false, features = ["rustls"], optional = true }

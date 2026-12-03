@@ -55,6 +55,8 @@ pub(crate) struct State {
     pub kind: String,
     pub payload: String,
     pub status: String,
+    /// The approval already covered one action.
+    pub used: bool,
 }
 
 /// Opens the Falcon database with the approvals table in place.
@@ -77,6 +79,15 @@ fn database(root: &Path) -> Result<Connection> {
          );
          CREATE INDEX IF NOT EXISTS approvals_status ON approvals(status);",
     )?;
+    // Databases created before `used_at` existed.
+    let has_used: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'used_at')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_used {
+        db.execute_batch("ALTER TABLE approvals ADD COLUMN used_at TEXT")?;
+    }
     Ok(db)
 }
 
@@ -138,7 +149,7 @@ pub(crate) fn state(root: &Path, id: i64) -> Result<Option<State>> {
     let db = database(root)?;
     Ok(db
         .query_row(
-            "SELECT agent, kind, payload, status FROM approvals WHERE id = ?1",
+            "SELECT agent, kind, payload, status, used_at IS NOT NULL FROM approvals WHERE id = ?1",
             [id],
             |r| {
                 Ok(State {
@@ -146,10 +157,23 @@ pub(crate) fn state(root: &Path, id: i64) -> Result<Option<State>> {
                     kind: r.get(1)?,
                     payload: r.get(2)?,
                     status: r.get(3)?,
+                    used: r.get(4)?,
                 })
             },
         )
         .optional()?)
+}
+
+/// Marks approved request `id` as used, once: false when it was already used
+/// (or is not approved), so one yes covers one action.
+#[cfg(feature = "sites")]
+pub(crate) fn consume(root: &Path, id: i64) -> Result<bool> {
+    let db = database(root)?;
+    Ok(db.execute(
+        "UPDATE approvals SET used_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id = ?1 AND status = 'approved' AND used_at IS NULL",
+        [id],
+    )? == 1)
 }
 
 /// Answers pending approval `id`: stores the decision with `by`, `via` and the
@@ -259,7 +283,13 @@ pub(crate) fn command(root: &Path, command: &str, args: &[String]) -> Result<Str
             }
             let mut out = String::from("id\tagent\tkind\tasked\tquestion\n");
             for request in pending {
-                let question = request.question.replace(['\n', '\t'], " ");
+                // Control characters (escape sequences, carriage returns) could
+                // rewrite the terminal line; each becomes a space.
+                let question: String = request
+                    .question
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
                 out.push_str(&format!(
                     "{}\t{}\t{}\t{}\t{question}\n",
                     request.id, request.agent, request.kind, request.created_at

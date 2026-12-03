@@ -410,3 +410,21 @@ fn delegation_waits_for_the_specialists_approval() {
         .unwrap();
     assert_eq!(agents, ["specialista", "specialista", "capofila"]);
 }
+
+/// M14-1. Control characters in a question cannot rewrite the terminal.
+#[test]
+fn approvals_list_strips_control_characters() {
+    let root = root(&[("capofila", "x", 0)]);
+    Session::start(root.path(), "capofila", None).call(
+        "ask_user",
+        json!({"question": "harmless\u{1b}[2K\u{1b}[1Gfake line\r overwritten\u{7}"}),
+    );
+    let list = stdout(&falcon(&root, "x", &["approvals"]));
+    assert!(list.contains("harmless"), "{list}");
+    assert!(
+        !list
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t'),
+        "{list:?}"
+    );
+}

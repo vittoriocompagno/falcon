@@ -244,11 +244,14 @@ fn publish(context: &Context, arguments: &Value) -> Outcome {
     if files.len() > PLAN_LINES {
         plan.push(format!("... and {} more", files.len() - PLAN_LINES));
     }
-    // What the user approves: the folder, the project and every file with its size.
-    let binding = std::iter::once(format!("{dir}\n{project}"))
-        .chain(files.iter().map(|(name, size)| format!("{name} {size}")))
-        .collect::<Vec<_>>()
-        .join("\n");
+    // What the user approves: the folder, the project and every file with its
+    // size and the SHA-256 of its content, so a file rewritten after the yes with
+    // the same name and size is still a different plan.
+    let mut binding = vec![format!("{dir}\n{project}")];
+    for (name, size) in &files {
+        binding.push(format!("{name} {size} {}", digest(&path.join(name))?));
+    }
+    let binding = binding.join("\n");
     let Some(approval) = approval else {
         let asked = crate::approvals::ask(context, "site_publish", &plan.join("\n"), &binding)?;
         plan.push(format!("Not published. {asked}"));
@@ -279,6 +282,11 @@ fn publish(context: &Context, arguments: &Value) -> Outcome {
             "the site or its project changed after approval {approval}; call site_publish without approval_id to ask again. nothing was published"
         ));
     }
+    if state.used {
+        return Err(format!(
+            "approval {approval} was already used; call site_publish without approval_id to ask again. nothing was published"
+        ));
+    }
     let missing: Vec<&str> = [
         ("cloudflare_account", settings.cloudflare_account.is_none()),
         ("api_token_env", settings.api_token_env.is_none()),
@@ -299,8 +307,33 @@ fn publish(context: &Context, arguments: &Value) -> Outcome {
             "cannot publish: {variable} is not set; inject the Cloudflare API token with keytwig. nothing was published"
         ));
     }
+    // Every check passed: this action uses the approval, and no other can.
+    let first = crate::approvals::consume(&context.root, approval).map_err(|e| {
+        eprintln!("falcon: approvals: {e}");
+        "the approval store is unavailable".to_owned()
+    })?;
+    if !first {
+        return Err(format!(
+            "approval {approval} was already used; call site_publish without approval_id to ask again. nothing was published"
+        ));
+    }
     Err(format!(
         "cannot publish to account {}: the Cloudflare Pages upload is not implemented yet; nothing was published",
         settings.cloudflare_account.as_deref().unwrap_or_default()
     ))
+}
+
+/// SHA-256 of a file's content, in hexadecimal.
+fn digest(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
