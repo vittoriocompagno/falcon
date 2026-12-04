@@ -119,6 +119,16 @@ fn init_can_install_dependencies_with_explicit_opt_in() {
     assert!(docker.trim_end().ends_with(" up -d"));
     let compose = fs::read_to_string(root.path().join("searxng/compose.yaml")).unwrap();
     assert!(compose.contains("127.0.0.1:8888:8080"));
+    let image = compose
+        .lines()
+        .find(|line| line.trim_start().starts_with("image:"))
+        .unwrap();
+    let digest = image
+        .split_once("@sha256:")
+        .expect("SearXNG must be pinned")
+        .1;
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let settings = fs::read_to_string(root.path().join("searxng/settings.yml")).unwrap();
     assert!(settings.contains("formats: [html, json]"));
 }
@@ -207,4 +217,125 @@ fn init_uses_cli_login_status_and_writes_telegram_routing_without_a_token() {
             .unwrap()
             .contains("claude")
     );
+}
+
+#[cfg(all(
+    feature = "worker-fake",
+    feature = "plane",
+    feature = "tables",
+    feature = "sites",
+    feature = "worker-loop"
+))]
+#[test]
+fn doctor_reports_changed_limits_and_sandbox_access() {
+    let root = tempdir().unwrap();
+    ok(run_init(root.path(), "\n\n"));
+    let path = root.path().join("falcon.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{base}\n[plane]\nmax_delegation_depth = 3\nmax_delegations_per_task = 5\n[tables]\nmax_tables = 100\nmax_rows = 10000\n[channels.\"ops.eu\"]\nlead = 'assistant'\nmax_turns_per_message = 10\n[sites]\nmax_files = 1000\nmax_bytes = 26214400\n[loop_worker]\nmax_response_bytes = 1048576\n[sandbox]\nread = []\nwrite = []\n")).unwrap();
+    let defaults = ok(falcon(root.path()).arg("doctor").output().unwrap());
+    assert!(!defaults.contains("Changed:"));
+    fs::write(&path, format!("{base}\n[plane]\nmax_delegation_depth = 50\nmax_delegations_per_task = 500\n[tables]\nmax_tables = 200\nmax_rows = 99999\n[channels.\"ops.eu\"]\nlead = 'assistant'\nmax_turns_per_message = 500\n[sites]\nmax_files = 99999\nmax_bytes = 777\n[loop_worker]\nmax_response_bytes = 222\n[sandbox]\nread = ['/private-test-path']\nwrite = ['/another-private-path']\n")).unwrap();
+    let output = ok(falcon(root.path()).arg("doctor").output().unwrap());
+    for line in [
+        "Changed: plane.max_delegation_depth = 50 (recommended: 3)",
+        "Changed: plane.max_delegations_per_task = 500 (recommended: 5)",
+        "Changed: tables.max_tables = 200 (recommended: 100)",
+        "Changed: tables.max_rows = 99999 (recommended: 10000)",
+        "Changed: channels.ops.eu.max_turns_per_message = 500 (recommended: 10)",
+        "Changed: sites.max_files = 99999 (recommended: 1000)",
+        "Changed: sites.max_bytes = 777 (recommended: 26214400)",
+        "Changed: loop_worker.max_response_bytes = 222 (recommended: 1048576)",
+        "Changed: sandbox.read",
+        "Changed: sandbox.write",
+    ] {
+        assert!(output.contains(line), "missing {line}: {output}");
+    }
+    assert!(!output.contains("private-test-path"));
+    assert!(!output.contains("another-private-path"));
+}
+
+#[cfg(all(feature = "worker-fake", feature = "plane"))]
+#[test]
+fn doctor_rejects_invalid_plane_limits_without_echoing_values() {
+    let root = tempdir().unwrap();
+    ok(run_init(root.path(), "\n\n"));
+    let path = root.path().join("falcon.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    for invalid in [
+        "max_delegation_depth = 'private-test-value'",
+        "max_delegations_per_task = 0",
+        "unrecognized_key = 1",
+    ] {
+        fs::write(&path, format!("{base}\n[plane]\n{invalid}\n")).unwrap();
+        let output = falcon(root.path()).arg("doctor").output().unwrap();
+        assert!(!output.status.success(), "{invalid}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Invalid: [plane]"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-test-value"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-test-value"));
+    }
+}
+
+#[cfg(all(feature = "worker-fake", feature = "twig", feature = "websearch"))]
+fn installer_commands(root: &Path) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    for tool in ["brew", "docker"] {
+        let path = bin.join(tool);
+        fs::write(&path, format!("#!/bin/sh\n/usr/bin/env > {tool}.env\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut command = falcon(root);
+    command.args(["init", "--install-deps"]).env("PATH", &bin);
+    command
+}
+
+#[cfg(all(feature = "worker-fake", feature = "twig", feature = "websearch"))]
+#[test]
+fn installers_keep_tool_settings_and_drop_provider_secrets() {
+    let root = tempdir().unwrap();
+    ok(installer_commands(root.path())
+        .env("HOME", root.path())
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("DOCKER_CONTEXT", "example")
+        .env("FALCON_TELEGRAM_TOKEN", "test-token")
+        .env("ANTHROPIC_API_KEY", "test-key")
+        .env("CLOUDFLARE_API_TOKEN", "test-cloudflare")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap());
+    for (tool, setting) in [
+        ("brew", "HOMEBREW_NO_AUTO_UPDATE=1"),
+        ("docker", "DOCKER_CONTEXT=example"),
+    ] {
+        let vars = fs::read_to_string(root.path().join(format!("{tool}.env"))).unwrap();
+        assert!(vars.contains("HOME="));
+        assert!(vars.contains(setting));
+        for secret in [
+            "FALCON_TELEGRAM_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "CLOUDFLARE_API_TOKEN",
+        ] {
+            assert!(!vars.contains(secret), "{tool} inherited {secret}");
+        }
+    }
+}
+
+#[cfg(all(feature = "worker-fake", feature = "twig", feature = "websearch"))]
+#[test]
+fn invalid_init_choice_leaves_installers_unstarted() {
+    let root = tempdir().unwrap();
+    let mut child = installer_commands(root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"nope\n").unwrap();
+    assert!(!child.wait().unwrap().success());
+    for path in ["brew.env", "docker.env", "searxng", "falcon.toml", "agents"] {
+        assert!(!root.path().join(path).exists(), "unexpected {path}");
+    }
 }

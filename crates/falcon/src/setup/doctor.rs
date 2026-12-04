@@ -30,6 +30,11 @@ pub(crate) fn doctor(root: &Path) -> Result<()> {
     })?;
     let mut healthy = check_agents(root, &root.join(runtime.agents_dir))?;
     healthy &= check_optional(root, &config);
+    #[cfg(feature = "plane")]
+    if !crate::delegation::check_config(&text) {
+        println!("Invalid: [plane] settings. Both delegation limits must be positive integers.");
+        healthy = false;
+    }
     report_thresholds(&config);
     if healthy {
         println!("Core setup checks passed.");
@@ -137,6 +142,10 @@ fn check_optional(root: &Path, config: &Table) -> bool {
         ("twig", cfg!(feature = "twig")),
         ("websearch", cfg!(feature = "websearch")),
         ("loop_worker", cfg!(feature = "worker-loop")),
+        ("plane", cfg!(feature = "plane")),
+        ("channels", cfg!(feature = "plane")),
+        ("tables", cfg!(feature = "tables")),
+        ("sites", cfg!(feature = "sites")),
     ] {
         if config.contains_key(name) && !built {
             println!("Unavailable: [{name}] is configured but its feature was not built.");
@@ -279,21 +288,7 @@ fn report_thresholds(config: &Table) {
                 .map(Some)
             })
             .flatten();
-        if let Some(actual) = actual {
-            match (actual, &recommended) {
-                (Value::Integer(_), Value::Integer(_)) | (Value::Float(_), Value::Float(_)) => {
-                    if *actual != recommended {
-                        println!("Changed: {key} = {actual} (recommended: {recommended})");
-                    }
-                }
-                (Value::Integer(actual), Value::Float(recommended)) => {
-                    if *actual as f64 != *recommended {
-                        println!("Changed: {key} = {actual} (recommended: {recommended})");
-                    }
-                }
-                _ => println!("Invalid: {key} must be a number (recommended: {recommended})"),
-            }
-        }
+        report_threshold(key, actual, recommended);
     };
     report(
         "worker_timeout_seconds",
@@ -308,11 +303,57 @@ fn report_thresholds(config: &Table) {
         "max_attempts",
         Value::from(queue::default_attempts() as i64),
     );
+    #[cfg(feature = "plane")]
+    {
+        report(
+            "plane.max_delegation_depth",
+            Value::from(crate::delegation::default_max_depth()),
+        );
+        report(
+            "plane.max_delegations_per_task",
+            Value::from(crate::delegation::default_max_delegations()),
+        );
+        if let Some(channels) = config.get("channels").and_then(Value::as_table) {
+            for (name, channel) in channels {
+                report_threshold(
+                    &format!("channels.{name}.max_turns_per_message"),
+                    channel.get("max_turns_per_message"),
+                    Value::from(crate::channels::default_max_turns()),
+                );
+            }
+        }
+    }
+    #[cfg(feature = "tables")]
+    {
+        report(
+            "tables.max_tables",
+            Value::from(crate::tables::default_max_tables()),
+        );
+        report(
+            "tables.max_rows",
+            Value::from(crate::tables::default_max_rows()),
+        );
+    }
+    #[cfg(feature = "sites")]
+    {
+        report(
+            "sites.max_files",
+            Value::from(crate::sites::default_max_files() as i64),
+        );
+        report(
+            "sites.max_bytes",
+            Value::from(crate::sites::default_max_bytes() as i64),
+        );
+    }
     #[cfg(feature = "worker-loop")]
     {
         report(
             "loop_worker.idle_seconds",
             Value::from(crate::worker_loop::default_idle() as i64),
+        );
+        report(
+            "loop_worker.max_response_bytes",
+            Value::from(crate::worker_loop::default_response_bytes() as i64),
         );
         for key in ["loop_worker.idle_tokens", "loop_worker.history_max_tokens"] {
             report(key, Value::from(crate::worker_loop::default_tokens()));
@@ -343,12 +384,37 @@ fn report_thresholds(config: &Table) {
             Value::from(crate::twig::default_memtwig_timeout() as i64),
         );
     }
-    if config
-        .get("sandbox")
-        .and_then(|table| table.get("mode"))
-        .and_then(Value::as_str)
-        == Some("off")
-    {
-        println!("Changed: sandbox.mode = off (recommended: auto)");
+    if let Some(sandbox) = config.get("sandbox") {
+        if sandbox.get("mode").and_then(Value::as_str) == Some("off") {
+            println!("Changed: sandbox.mode = off (recommended: auto)");
+        }
+        for key in ["read", "write"] {
+            if let Some(paths) = sandbox.get(key).and_then(Value::as_array)
+                && !paths.is_empty()
+            {
+                println!(
+                    "Changed: sandbox.{key} has {} extra entries (recommended: none)",
+                    paths.len()
+                );
+            }
+        }
+    }
+}
+
+fn report_threshold(key: &str, actual: Option<&Value>, recommended: Value) {
+    if let Some(actual) = actual {
+        match (actual, &recommended) {
+            (Value::Integer(_), Value::Integer(_)) | (Value::Float(_), Value::Float(_)) => {
+                if *actual != recommended {
+                    println!("Changed: {key} = {actual} (recommended: {recommended})");
+                }
+            }
+            (Value::Integer(actual), Value::Float(recommended)) => {
+                if *actual as f64 != *recommended {
+                    println!("Changed: {key} = {actual} (recommended: {recommended})");
+                }
+            }
+            _ => println!("Invalid: {key} must be a number (recommended: {recommended})"),
+        }
     }
 }

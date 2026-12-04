@@ -4,6 +4,7 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
+    process::Command,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -94,6 +95,17 @@ fn probe_login(root: &Path, worker: &Worker) -> bool {
     };
     // These are local subscription checks. Keep Falcon's and providers' API keys
     // out of the child and discard any account details the CLI prints.
+    configure_environment(&mut command, None);
+    command
+        .args(worker.auth)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command.status().is_ok_and(|status| status.success())
+}
+
+fn configure_environment(command: &mut Command, tool_prefix: Option<&str>) {
     command.env_clear();
     for key in [
         "HOME",
@@ -112,13 +124,12 @@ fn probe_login(root: &Path, worker: &Worker) -> bool {
             command.env(key, value);
         }
     }
-    command
-        .args(worker.auth)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command.status().is_ok_and(|status| status.success())
+    if let Some(prefix) = tool_prefix {
+        command.envs(
+            env::vars_os()
+                .filter(|(key, _)| key.to_str().is_some_and(|key| key.starts_with(prefix))),
+        );
+    }
 }
 
 fn executable_on_path(name: &str) -> bool {
@@ -178,15 +189,8 @@ pub(crate) fn init(root: &Path, args: &[String]) -> Result<()> {
         }
     }
 
-    if install {
-        install::dependencies(root)?;
-    }
-    if cfg!(feature = "twig") {
-        for name in ["memtwig", "keytwig"] {
-            if !executable_on_path(name) {
-                println!("Missing: {name}. See docs/first-run.md for setup.");
-            }
-        }
+    if install && !cfg!(all(feature = "twig", feature = "websearch")) {
+        return Err("--install-deps requires the twig and websearch features".into());
     }
 
     println!("Starter team: assistant, researcher, coder.");
@@ -245,6 +249,16 @@ pub(crate) fn init(root: &Path, args: &[String]) -> Result<()> {
         None
     };
 
+    if install {
+        install::dependencies(root)?;
+    }
+    if cfg!(feature = "twig") {
+        for name in ["memtwig", "keytwig"] {
+            if !executable_on_path(name) {
+                println!("Missing: {name}. See docs/first-run.md for setup.");
+            }
+        }
+    }
     write_setup(root, worker, &model, telegram)?;
     println!("Created falcon.toml and agents/. Try `falcon run --agent assistant \"hello\"`.");
     if telegram.is_some() {

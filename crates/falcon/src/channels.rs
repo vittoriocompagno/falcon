@@ -64,7 +64,7 @@ struct Channel {
     max_turns_per_message: i64,
 }
 
-fn default_max_turns() -> i64 {
+pub(crate) fn default_max_turns() -> i64 {
     DEFAULT_MAX_TURNS
 }
 

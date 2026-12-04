@@ -88,11 +88,11 @@ impl Default for Settings {
     }
 }
 
-fn default_max_tables() -> i64 {
+pub(crate) fn default_max_tables() -> i64 {
     DEFAULT_MAX_TABLES
 }
 
-fn default_max_rows() -> i64 {
+pub(crate) fn default_max_rows() -> i64 {
     DEFAULT_MAX_ROWS
 }
 

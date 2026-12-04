@@ -26,8 +26,9 @@ or database. The fake worker gives a fixed response for an offline test.
 
 With the `twig` and `websearch` features, use `falcon init --install-deps`
 to install missing memtwig and keytwig binaries from the official Homebrew
-tap and start SearXNG with Docker Compose. Have Homebrew and a local Docker
-engine with the Compose plugin available on Linux or macOS. Docker must
+tap and start SearXNG with Docker Compose after setup accepts your answers.
+The generated Compose file pins the SearXNG image by digest. Have Homebrew
+and a local Docker engine with the Compose plugin available on Linux or macOS. Docker must
 have port 8888 free on IPv4 loopback. Setup writes the Compose project to
 `searxng/`, with JSON search enabled and access bound to `127.0.0.1:8888`.
 To stop it, run `docker compose --file searxng/compose.yaml down`. If you

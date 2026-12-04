@@ -1,4 +1,4 @@
-use super::{Result, executable_on_path};
+use super::{Result, configure_environment, executable_on_path};
 use std::{
     fmt::Write as _,
     fs::{self, File},
@@ -10,7 +10,7 @@ use std::{
 
 const COMPOSE: &str = r#"services:
   searxng:
-    image: docker.io/searxng/searxng:latest
+    image: docker.io/searxng/searxng:2026.12.1-21ec6283b@sha256:d33fb80abb0cfc1fcb131d2d6eb85f9de0db11c6b0c37b173f2131611cc5566e
     restart: unless-stopped
     ports:
       - "127.0.0.1:8888:8080"
@@ -24,9 +24,6 @@ volumes:
 "#;
 
 pub(super) fn dependencies(root: &Path) -> Result<()> {
-    if !cfg!(all(feature = "twig", feature = "websearch")) {
-        return Err("--install-deps requires the twig and websearch features".into());
-    }
     let packages: Vec<_> = [
         ("memtwig", "memtwig/tap/memtwig"),
         ("keytwig", "memtwig/tap/keytwig"),
@@ -46,10 +43,9 @@ pub(super) fn dependencies(root: &Path) -> Result<()> {
     }
     if !packages.is_empty() {
         println!("Installing missing twig binaries with Homebrew.");
-        let status = Command::new("brew")
-            .arg("install")
-            .args(packages)
-            .status()?;
+        let mut brew = Command::new("brew");
+        configure_environment(&mut brew, Some("HOMEBREW_"));
+        let status = brew.arg("install").args(packages).status()?;
         if !status.success() {
             return Err("Homebrew failed to install the twig binaries.".into());
         }
@@ -87,7 +83,9 @@ pub(super) fn dependencies(root: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     println!("Starting SearXNG on 127.0.0.1:8888 with Docker Compose.");
-    let status = Command::new("docker")
+    let mut docker = Command::new("docker");
+    configure_environment(&mut docker, Some("DOCKER_"));
+    let status = docker
         .args(["compose", "--file"])
         .arg(dir.join("compose.yaml"))
         .args(["up", "-d"])

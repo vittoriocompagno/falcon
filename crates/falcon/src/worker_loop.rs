@@ -36,7 +36,7 @@ const DEFAULT_KEY: &str = "FALCON_LOOP_API_KEY";
 fn default_key() -> String {
     DEFAULT_KEY.into()
 }
-fn default_response_bytes() -> u64 {
+pub(crate) fn default_response_bytes() -> u64 {
     1024 * 1024
 }
 fn config(root: &Path) -> Result<Option<LoopConfig>> {
