@@ -161,6 +161,41 @@ fn cli_home(worker: &str) -> Option<CliHome> {
     }
 }
 
+/// Files a CLI reads as instructions or configuration from its working
+/// directory. The work directory keeps the agent's files between turns, so one
+/// turn (misled by a web page, say) could leave instructions there that every
+/// later turn of the agent follows; Falcon removes them before each turn. The
+/// agent's instructions come only from its `AGENTS.md` in the agents folder.
+const SELF_INSTRUCTIONS: &[&str] = &[
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "AGENTS.override.md",
+    "GEMINI.md",
+    ".claude",
+    ".codex",
+    ".mcp.json",
+];
+
+/// Removes `path` (file, symlink or folder) if present, with a notice.
+fn forget(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let removed = if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
+        Ok(()) => eprintln!(
+            "falcon: removed {} left by an earlier turn: workers do not keep instructions between turns",
+            path.display()
+        ),
+        Err(error) => eprintln!("falcon: cannot remove {}: {error}", path.display()),
+    }
+}
+
 /// Whether `name` matches `pattern` (`*` only at the end).
 fn matches(pattern: &str, name: &str) -> bool {
     match pattern.strip_suffix('*') {
@@ -250,6 +285,9 @@ fn cli_paths(
     if worker == "claude" && dir.exists() {
         let project = claude_project(home, workspace);
         std::fs::create_dir_all(&project)?;
+        // Claude's automatic memory for this project is loaded into every
+        // later session: what one turn wrote there would instruct the next.
+        forget(&project.join("memory"));
         write.push(project);
     }
     Ok((read, write))
@@ -570,6 +608,9 @@ impl Policy {
         let workdir = base.join(agent);
         std::fs::create_dir_all(&workdir)?;
         let workdir = workdir.canonicalize()?;
+        for name in SELF_INSTRUCTIONS {
+            forget(&workdir.join(name));
+        }
         if let (Some(home), Some(cli)) = (&home, cli_home(worker)) {
             let (cli_read, cli_write) = cli_paths(&cli, home, &workdir, backend, worker)?;
             // A symlinked entry is shown where it points; the CLI's own files

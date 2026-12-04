@@ -37,6 +37,11 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const SOCKET_DIR: &str = ".falcon-mcp";
 /// The token file next to the socket.
 const TOKEN: &str = "token";
+/// The file with the id of the Falcon process that owns a turn's folder.
+const OWNER: &str = "pid";
+/// A folder without an owner file is left alone this long: it may be one that
+/// another Falcon is creating right now.
+const UNOWNED_GRACE: Duration = Duration::from_secs(60);
 /// Longest token line the broker reads.
 const TOKEN_MAX: usize = 128;
 
@@ -60,6 +65,7 @@ impl Broker {
             .recursive(true)
             .mode(0o700)
             .create(&parent)?;
+        remove_orphans(&parent);
         // A short random name: macOS limits socket paths to 103 bytes, and a
         // temporary root there is already about 75. A taken name is retried.
         let mut attempt = 0;
@@ -73,6 +79,12 @@ impl Broker {
                 Err(error) => return Err(error.into()),
             }
         };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(OWNER))?
+            .write_all(std::process::id().to_string().as_bytes())?;
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -173,6 +185,44 @@ impl Drop for Broker {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Removes the turn folders whose Falcon process is gone (killed with
+/// `kill -9`, say, so its `Drop` never ran): their socket and token are of no
+/// use to anyone. Errors are ignored; the next start tries again.
+fn remove_orphans(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let owner = std::fs::read_to_string(dir.join(OWNER))
+            .ok()
+            .and_then(|text| text.trim().parse::<libc::pid_t>().ok());
+        let orphan = match owner {
+            Some(pid) => !alive(pid),
+            None => entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > UNOWNED_GRACE)),
+        };
+        if orphan {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Whether process `pid` exists (a process of another user counts too).
+fn alive(pid: libc::pid_t) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// 32 random hexadecimal digits.

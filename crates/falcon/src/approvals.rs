@@ -385,15 +385,19 @@ fn ask_user(context: &Context, arguments: &Value) -> Outcome {
     ask(context, "ask_user", question, "")
 }
 
-/// Characters that change how a terminal shows the rest of a line: control
-/// characters, line and paragraph separators, and the bidirectional marks,
-/// embeddings, overrides and isolates (U+061C, U+200E-U+200F, U+202A-U+202E,
-/// U+2066-U+2069).
+/// Characters that change how a terminal shows the rest of a line, or hide
+/// text in it: control characters, line and paragraph separators, the
+/// bidirectional marks, embeddings, overrides and isolates (U+061C,
+/// U+200E-U+200F, U+202A-U+202E, U+2066-U+2069), and the invisible zero-width
+/// characters (U+200B-U+200D, U+2060, U+FEFF).
 fn unsafe_on_terminal(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{061C}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2060}'
+                | '\u{FEFF}'
                 | '\u{200E}'
                 | '\u{200F}'
                 | '\u{2028}'

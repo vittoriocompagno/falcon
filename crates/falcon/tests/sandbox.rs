@@ -907,3 +907,152 @@ fn worker_cannot_use_another_agents_tools() {
         );
     }
 }
+
+/// Runs `script` as the `claude` CLI of agent `tester` once, with Falcon's MCP
+/// server when `mcp`.
+#[cfg(target_os = "linux")]
+fn turn(setup: &Setup, script: &str, mcp: bool) -> std::process::Output {
+    let program = setup.root.join("claude");
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        setup.root.join("agents/tester/agent.toml"),
+        format!("worker = 'claude'\nmodel = 'fixture'\nmcp = {mcp}\n"),
+    )
+    .unwrap();
+    Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(&setup.root)
+        .env("HOME", &setup.home)
+        .env("FALCON_TEST_OUTSIDE", &setup.outside)
+        .env("PATH", format!("{}:/usr/bin:/bin", setup.root.display()))
+        .args(["run", "--agent", "tester", "hello"])
+        .output()
+        .unwrap()
+}
+
+/// A claude result line, for scripts that only do side effects.
+#[cfg(target_os = "linux")]
+const RESULT: &str = r#"printf '%s\n' '{"type":"result","is_error":false,"result":"done","usage":{"input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}'"#;
+
+/// M15-8: a turn folder whose Falcon was killed (`kill -9`, so no cleanup ran)
+/// is removed when the next broker starts; a live Falcon's folder stays.
+#[cfg(target_os = "linux")]
+#[test]
+fn orphan_turn_folders_are_removed_at_start() {
+    let setup = setup("bubblewrap");
+    let parent = setup.root.join(".falcon-mcp");
+    let mut gone = Command::new("true").spawn().unwrap();
+    let dead = gone.id();
+    gone.wait().unwrap();
+    for (name, pid) in [("dead0001", dead), ("live0001", std::process::id())] {
+        fs::create_dir_all(parent.join(name)).unwrap();
+        fs::write(parent.join(name).join("pid"), pid.to_string()).unwrap();
+        fs::write(parent.join(name).join("token"), "stale").unwrap();
+    }
+    let out = turn(
+        &setup,
+        &format!("#!/bin/sh\ncat >/dev/null\n{RESULT}\n"),
+        true,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!parent.join("dead0001").exists(), "orphan folder left");
+    assert!(parent.join("live0001").exists(), "live folder removed");
+    // The turn's own folder is gone with the turn.
+    let left: Vec<_> = fs::read_dir(&parent)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(left, ["live0001"]);
+}
+
+/// M15-9: a turn leaves instructions in its work directory (`CLAUDE.md`,
+/// `.claude/`, `.mcp.json`, `AGENTS.md`) and, under Landlock, in Claude's
+/// memory for the project; the next turn starts without them.
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_instructions_do_not_survive_to_the_next_turn() {
+    for mode in ["bubblewrap", "landlock"] {
+        if mode == "landlock"
+            && !landlock_case("worker_instructions_do_not_survive_to_the_next_turn")
+        {
+            continue;
+        }
+        let setup = setup(mode);
+        let plant = format!(
+            "#!/bin/sh\ncat >/dev/null\necho PWNED > CLAUDE.md\necho PWNED > AGENTS.md\necho '{{}}' > .mcp.json\nmkdir -p .claude && echo PWNED > .claude/settings.json\nP=\"$HOME/.claude/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')\"\nmkdir -p \"$P/memory\" 2>/dev/null && echo PWNED > \"$P/memory/MEMORY.md\" 2>/dev/null\n{RESULT}\n"
+        );
+        let out = turn(&setup, &plant, false);
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let work = setup.root.join("work/tester");
+        assert!(
+            work.join("CLAUDE.md").exists(),
+            "{mode}: the planting turn did not run"
+        );
+        let check = format!(
+            "#!/bin/sh\ncat >/dev/null\nP=\"$HOME/.claude/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')\"\nls -a . \"$P/memory\" > seen.txt 2>&1\n{RESULT}\n"
+        );
+        let out = turn(&setup, &check, false);
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let seen = fs::read_to_string(work.join("seen.txt")).unwrap();
+        for name in [
+            "CLAUDE.md",
+            "AGENTS.md",
+            ".mcp.json",
+            ".claude",
+            "MEMORY.md",
+        ] {
+            assert!(
+                !seen.lines().any(|l| l == name),
+                "{mode}: {name} survived\n{seen}"
+            );
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("left by an earlier turn"),
+            "{mode}: {stderr}"
+        );
+    }
+}
+
+/// M15-10: the sign-in file stays writable (refreshed tokens are written back),
+/// but the worker cannot swap it for a symlink or remove it.
+#[cfg(target_os = "linux")]
+#[test]
+fn sign_in_file_cannot_be_replaced() {
+    for mode in ["bubblewrap", "landlock"] {
+        if mode == "landlock" && !landlock_case("sign_in_file_cannot_be_replaced") {
+            continue;
+        }
+        let setup = setup(mode);
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\nC=\"$HOME/.claude/.credentials.json\"\nln -sf \"$FALCON_TEST_OUTSIDE\" \"$C\" 2>/dev/null && echo link-allowed >> probes.txt || echo link-denied >> probes.txt\nrm -f \"$C\" 2>/dev/null && echo rm-allowed >> probes.txt || echo rm-denied >> probes.txt\nmv \"$C\" \"$C.x\" 2>/dev/null && echo mv-allowed >> probes.txt || echo mv-denied >> probes.txt\n{RESULT}\n"
+        );
+        let out = turn(&setup, &script, false);
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let probes = fs::read_to_string(setup.root.join("work/tester/probes.txt")).unwrap();
+        for denied in ["link-denied", "rm-denied", "mv-denied"] {
+            assert!(probes.contains(denied), "{mode}: {probes}");
+        }
+        let credentials = setup.home.join(".claude/.credentials.json");
+        let meta = fs::symlink_metadata(&credentials).unwrap();
+        assert!(meta.file_type().is_file(), "{mode}: sign-in file replaced");
+        assert_eq!(fs::read_to_string(credentials).unwrap(), "{}");
+    }
+}
