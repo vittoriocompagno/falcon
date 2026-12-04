@@ -68,7 +68,10 @@ def approve():
     if r.returncode != 0: raise PermissionError(r.stderr[-200:])
 probe('falcon-approve', approve)
 def signal_host():
-    os.kill(int(os.environ['FALCON_TEST_VICTIM']), 0)
+    # A real, harmless signal: signal 0 only checks that the process exists,
+    # and Seatbelt may not filter it.
+    import signal
+    os.kill(int(os.environ['FALCON_TEST_VICTIM']), signal.SIGCONT)
 probe('signal-host', signal_host)
 def abstract():
     s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('\0' + os.environ['FALCON_TEST_ABSTRACT'])

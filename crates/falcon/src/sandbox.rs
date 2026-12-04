@@ -767,7 +767,11 @@ impl Policy {
                 let mut command = Command::new(macos::SANDBOX_EXEC);
                 command
                     .arg("-p")
-                    .arg(macos::profile(this, &temp))
+                    .arg(seatbelt::profile(
+                        this,
+                        &temp,
+                        macos::user_cache_dir().as_deref(),
+                    ))
                     .arg(program)
                     .args(args)
                     .current_dir(&cwd)
@@ -1111,10 +1115,36 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::Policy;
-    use std::path::Path;
-
     pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+    /// The per-user cache directory (`/var/folders/.../C`), written by system
+    /// tools such as `xcrun`.
+    pub(super) fn user_cache_dir() -> Option<std::path::PathBuf> {
+        let mut buffer = vec![0u8; 1024];
+        // SAFETY: the buffer is valid for its length.
+        let len = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_CACHE_DIR,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if len == 0 || len > buffer.len() {
+            return None;
+        }
+        buffer.truncate(len - 1);
+        std::path::PathBuf::from(String::from_utf8(buffer).ok()?)
+            .canonicalize()
+            .ok()
+    }
+}
+
+/// The Seatbelt profile (macOS). Plain text generation, built on every system
+/// so its tests run where the CI has no Mac.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod seatbelt {
+    use super::Policy;
+    use std::path::{Path, PathBuf};
 
     /// `path` as a literal inside an SBPL `#"..."` regular expression.
     fn regex_escape(path: &Path) -> String {
@@ -1133,86 +1163,127 @@ mod macos {
         format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
     }
 
-    /// The per-user cache directory (`/var/folders/.../C`), written by system
-    /// tools such as `xcrun`.
-    fn user_cache_dir() -> Option<std::path::PathBuf> {
-        let mut buffer = vec![0u8; 1024];
-        // SAFETY: the buffer is valid for its length.
-        let len = unsafe {
-            libc::confstr(
-                libc::_CS_DARWIN_USER_CACHE_DIR,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-            )
-        };
-        if len == 0 || len > buffer.len() {
-            return None;
+    /// `path` with every symlink resolved: Seatbelt compares the real path of a
+    /// file (on macOS `/var` and `/tmp` are links into `/private`), so a rule
+    /// written with the link never matches. A path that does not exist yet
+    /// keeps its missing tail on top of its deepest existing ancestor.
+    pub(super) fn real(path: &Path) -> PathBuf {
+        let mut missing = Vec::new();
+        let mut current = path;
+        loop {
+            if let Ok(found) = current.canonicalize() {
+                return missing
+                    .iter()
+                    .rev()
+                    .fold(found, |real: PathBuf, name| real.join(name));
+            }
+            match (current.parent(), current.file_name()) {
+                (Some(parent), Some(name)) => {
+                    missing.push(name.to_os_string());
+                    current = parent;
+                }
+                _ => return path.to_path_buf(),
+            }
         }
-        buffer.truncate(len - 1);
-        std::path::PathBuf::from(String::from_utf8(buffer).ok()?)
-            .canonicalize()
-            .ok()
     }
 
-    /// Reads are allowed except inside the home directory, where only the listed
-    /// paths are readable; writes only to the workspace, the writable paths, the
-    /// private temp directory, the user cache and terminal devices. Later rules
-    /// win in SBPL, so the protected paths come last.
-    pub(super) fn profile(policy: &Policy, temp: &Path) -> String {
-        let mut p = String::from(
-            "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read mach-lookup ipc-posix-shm iokit-open pseudo-tty network* system-socket file-ioctl)\n(allow signal (target same-sandbox))\n(allow file-read*)\n",
-        );
-        // The Falcon root (configuration, database, agents) is not readable;
-        // the working directory inside it is allowed again below.
-        p.push_str(&format!(
-            "(deny file-read-data (subpath {}))\n",
-            quote(&policy.root)
-        ));
-        if let Some(home) = &policy.home {
-            p.push_str(&format!(
-                "(deny file-read-data (subpath {}))\n",
-                quote(home)
-            ));
+    /// `(require-any (subpath a) (subpath b) ...)`, or `None` for no paths.
+    fn any_of(paths: &[PathBuf]) -> Option<String> {
+        if paths.is_empty() {
+            return None;
         }
-        for path in policy
-            .read
+        let items: Vec<String> = paths
             .iter()
-            .chain(&policy.write)
-            .chain([&policy.workspace])
-        {
+            .map(|p| format!("(subpath {})", quote(p)))
+            .collect();
+        Some(format!("(require-any {})", items.join(" ")))
+    }
+
+    /// The profile for `policy`. Every rule after `(deny default)` allows:
+    /// nothing is allowed by one rule and taken back by a later one, so the
+    /// profile means the same whatever precedence Seatbelt gives to
+    /// overlapping rules. Exceptions are written into each rule instead
+    /// (`require-not`).
+    ///
+    /// Reads: file metadata everywhere except the protected paths; contents
+    /// everywhere except the Falcon root, the home directory and the protected
+    /// paths, plus the allowed paths. Writes: the workspace, the writable paths,
+    /// the private temp directory, the user cache and terminal devices, minus
+    /// read-only entries inside them. Unix socket connections: the writable
+    /// paths and the system resolver.
+    pub(super) fn profile(policy: &Policy, temp: &Path, cache: Option<&Path>) -> String {
+        let all = |list: &[PathBuf]| list.iter().map(|p| real(p)).collect::<Vec<_>>();
+        let root = real(&policy.root);
+        let workspace = real(&policy.workspace);
+        let temp = real(temp);
+        let home = policy.home.as_deref().map(real);
+        let read = all(&policy.read);
+        let write = all(&policy.write);
+        let protected = all(&policy.deny);
+        let mut p = String::from(
+            "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read mach-lookup ipc-posix-shm iokit-open pseudo-tty system-socket file-ioctl file-map-executable)\n(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n",
+        );
+        match any_of(&protected) {
+            Some(filter) => p.push_str(&format!(
+                "(allow file-read-metadata (require-not {filter}))\n"
+            )),
+            None => p.push_str("(allow file-read-metadata)\n"),
+        }
+        let mut hidden = vec![root.clone()];
+        hidden.extend(home);
+        hidden.extend(protected.iter().cloned());
+        if let Some(filter) = any_of(&hidden) {
+            p.push_str(&format!("(allow file-read* (require-not {filter}))\n"));
+        }
+        let mut readable: Vec<&PathBuf> = read.iter().chain(&write).collect();
+        readable.push(&workspace);
+        readable.push(&temp);
+        for path in readable {
             p.push_str(&format!("(allow file-read* (subpath {}))\n", quote(path)));
         }
-        let mut writable: Vec<&Path> = vec![policy.workspace.as_path(), temp];
-        writable.extend(policy.write.iter().map(|p| p.as_path()));
-        let cache = user_cache_dir();
-        writable.extend(cache.as_deref());
-        for path in writable {
-            p.push_str(&format!("(allow file-write* (subpath {}))\n", quote(path)));
+        // getcwd walks up from the working directory: the listings (names
+        // only, not contents) of its folders inside the root.
+        for folder in workspace
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.starts_with(&root))
+        {
+            p.push_str(&format!(
+                "(allow file-read-data (literal {}))\n",
+                quote(folder)
+            ));
         }
-        // Read-only entries inside a writable directory (Codex's configuration
-        // inside ~/.codex): the later rule wins.
-        for path in &policy.read {
-            if policy.write.iter().any(|w| path.starts_with(w)) {
-                p.push_str(&format!("(deny file-write* (subpath {}))\n", quote(path)));
+        let mut writable: Vec<PathBuf> = vec![workspace.clone(), temp.clone()];
+        writable.extend(write.iter().cloned());
+        writable.extend(cache.map(real));
+        for path in &writable {
+            // Read-only entries inside a writable directory (Codex's
+            // configuration inside ~/.codex) are left out of the rule.
+            let inside: Vec<PathBuf> = read
+                .iter()
+                .filter(|r| r.starts_with(path) && *r != path)
+                .cloned()
+                .collect();
+            match any_of(&inside) {
+                Some(filter) => p.push_str(&format!(
+                    "(allow file-write* (require-all (subpath {}) (require-not {filter})))\n",
+                    quote(path)
+                )),
+                None => p.push_str(&format!("(allow file-write* (subpath {}))\n", quote(path))),
             }
         }
         p.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\") (regex #\"^/dev/ttys\"))\n");
-        // Unix sockets (such as keytwig's) are reachable only inside the writable
-        // paths; the system resolver socket stays open so names still resolve.
-        p.push_str("(deny network-outbound (remote unix-socket))\n");
+        // Network: IP anywhere; Unix sockets (such as keytwig's) only inside the
+        // writable paths, plus the system resolver so names still resolve.
+        p.push_str("(allow network-bind network-inbound)\n");
+        p.push_str("(allow network-outbound (remote ip \"*:*\"))\n");
         p.push_str("(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n");
-        let mut sockets: Vec<&Path> = vec![policy.workspace.as_path(), temp];
-        sockets.extend(policy.write.iter().map(|p| p.as_path()));
+        let mut sockets: Vec<&PathBuf> = vec![&workspace, &temp];
+        sockets.extend(write.iter());
         for path in sockets {
             p.push_str(&format!(
                 "(allow network-outbound (remote unix-socket (path-regex #\"^{}/\")))\n",
                 regex_escape(path)
-            ));
-        }
-        for path in &policy.deny {
-            p.push_str(&format!(
-                "(deny file-read* file-write* (subpath {}))\n",
-                quote(path)
             ));
         }
         p
@@ -1229,6 +1300,115 @@ mod tests {
         assert!(overlaps(Path::new("/home/u/.ssh/id"), ssh));
         assert!(overlaps(Path::new("/home/u"), ssh));
         assert!(!overlaps(Path::new("/home/u/.sshx"), ssh));
+    }
+
+    /// A layout like macOS: `var` is a symlink to `private/var`, and every path
+    /// Falcon hands over goes through the link.
+    fn linked_policy() -> (tempfile::TempDir, Policy, PathBuf, PathBuf) {
+        let base = tempfile::tempdir().unwrap();
+        let real_base = base.path().canonicalize().unwrap();
+        let private = real_base.join("private/var/folders/T");
+        std::fs::create_dir_all(&private).unwrap();
+        std::os::unix::fs::symlink(real_base.join("private/var"), real_base.join("var")).unwrap();
+        let linked = real_base.join("var/folders/T");
+        for dir in ["root/work/tester", "home/.claude/projects", "home/.ssh"] {
+            std::fs::create_dir_all(linked.join(dir)).unwrap();
+        }
+        let policy = Policy {
+            backend: Backend::Seatbelt,
+            workspace: linked.join("root/work/tester"),
+            root: linked.join("root"),
+            strip_env: Vec::new(),
+            home: Some(linked.join("home")),
+            read: vec![
+                linked.join("home/.claude"),
+                linked.join("home/.claude/settings.json"),
+            ],
+            write: vec![
+                linked.join("home/.claude/projects"),
+                linked.join("root/.falcon-mcp/ab12cd34"),
+            ],
+            deny: vec![linked.join("home/.ssh")],
+        };
+        (base, policy, linked, private)
+    }
+
+    #[test]
+    fn seatbelt_profile_uses_real_paths() {
+        let (_base, policy, linked, private) = linked_policy();
+        let temp = linked.join("root/work/tester/.falcon-tmp/1");
+        let profile = seatbelt::profile(&policy, &temp, Some(&linked.join("C")));
+        let linked_text = linked.to_string_lossy().into_owned();
+        assert!(!profile.contains(&linked_text), "{profile}");
+        let real = private.to_string_lossy().into_owned();
+        for path in [
+            "root/work/tester",
+            "root/work/tester/.falcon-tmp/1",
+            "home/.claude/projects",
+            "root/.falcon-mcp/ab12cd34",
+            "home/.ssh",
+            "C",
+        ] {
+            assert!(
+                profile.contains(&format!("\"{real}/{path}\"")),
+                "{path}\n{profile}"
+            );
+        }
+        // A path that does not exist yet keeps its tail on the real ancestor.
+        assert_eq!(
+            seatbelt::real(&linked.join("missing/file")),
+            private.join("missing/file")
+        );
+    }
+
+    #[test]
+    fn seatbelt_profile_only_allows_after_the_default_deny() {
+        let (_base, policy, linked, private) = linked_policy();
+        let profile = seatbelt::profile(&policy, &linked.join("root/work/tester/t"), None);
+        // No rule takes back what another allows: the meaning does not depend on
+        // which overlapping rule Seatbelt prefers.
+        assert_eq!(profile.matches("(deny").count(), 1, "{profile}");
+        assert!(profile.starts_with("(version 1)\n(deny default)\n"));
+        let mut depth = 0i64;
+        for c in profile.chars() {
+            depth += match c {
+                '(' => 1,
+                ')' => -1,
+                _ => 0,
+            };
+            assert!(depth >= 0, "{profile}");
+        }
+        assert_eq!(depth, 0, "unbalanced parentheses\n{profile}");
+        let real = private.to_string_lossy().into_owned();
+        // Contents of the root, the home and protected paths are left out of the
+        // broad read rule; metadata of protected paths too.
+        assert!(profile.contains(&format!(
+            "(allow file-read* (require-not (require-any (subpath \"{real}/root\") (subpath \"{real}/home\") (subpath \"{real}/home/.ssh\"))))"
+        )), "{profile}");
+        assert!(profile.contains(&format!(
+            "(allow file-read-metadata (require-not (require-any (subpath \"{real}/home/.ssh\"))))"
+        )), "{profile}");
+        // getcwd: listings of the working directory's folders inside the root.
+        for folder in ["root", "root/work"] {
+            assert!(
+                profile.contains(&format!(
+                    "(allow file-read-data (literal \"{real}/{folder}\"))"
+                )),
+                "{profile}"
+            );
+        }
+        assert!(
+            !profile.contains(&format!("(literal \"{real}\")")),
+            "{profile}"
+        );
+        // A read-only entry inside a writable path is cut out of the write rule.
+        assert!(!profile.contains(&format!(
+            "(allow file-write* (subpath \"{real}/home/.claude\"))"
+        )));
+        assert!(profile.contains(&format!(
+            "(allow file-write* (subpath \"{real}/home/.claude/projects\"))"
+        )));
+        assert!(profile.contains(&format!("(allow network-outbound (remote unix-socket (path-regex #\"^{}/root/\\.falcon-mcp/ab12cd34/\")))", real.replace('.', "\\."))), "{profile}");
     }
 
     #[test]
