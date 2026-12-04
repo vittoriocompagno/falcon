@@ -926,3 +926,459 @@ fn unknown_telegram_keys_stop_the_start() {
     write(&config);
     assert_ok(&run_once(root.path(), &server));
 }
+
+// Ticket 17: approvals with buttons, alerts and the daily report.
+
+/// A fake that also answers answerCallbackQuery like Telegram (`true`).
+fn fake(updates: Vec<Value>) -> FakeTelegram {
+    FakeTelegram::start(updates, |call, _| {
+        (call.method == "AnswerCallbackQuery")
+            .then(|| Reply::json(json!({"ok":true,"result":true})))
+    })
+}
+
+fn sql(root: &Path, statement: &str) {
+    let db = rusqlite::Connection::open(root.join("falcon.db")).unwrap();
+    db.execute_batch(statement).unwrap();
+}
+
+fn query_text(root: &Path, statement: &str) -> String {
+    let db = rusqlite::Connection::open(root.join("falcon.db")).unwrap();
+    db.query_row(statement, [], |r| r.get(0)).unwrap()
+}
+
+/// Runs a falcon command in the root and returns its output.
+fn falcon_cli(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Queues an `ask_user` approval for `tester`, as the tool would.
+fn ask(root: &Path, question: &str) {
+    assert_ok(&falcon_cli(root, &["approvals"]));
+    let db = rusqlite::Connection::open(root.join("falcon.db")).unwrap();
+    db.execute(
+        "INSERT INTO approvals(agent, kind, question) VALUES ('tester', 'ask_user', ?1)",
+        [question],
+    )
+    .unwrap();
+}
+
+fn press(id: i64, user: i64, chat: i64, message: i64, data: &str) -> Value {
+    json!({"update_id":id,"callback_query":{
+        "id":format!("press-{id}"),
+        "from":{"id":user,"is_bot":false,"first_name":"x","username":"phone"},
+        "message":{"message_id":message,"date":1,"chat":{"id":chat,"type":"private","first_name":"x"},"text":"Approval"},
+        "chat_instance":"x","data":data}})
+}
+
+/// The callback data of the button `label` on the message that asked approval `id`.
+fn button(server: &FakeTelegram, id: i64, label: &str) -> String {
+    let asked = server
+        .sent()
+        .into_iter()
+        .find(|c| text_of(c).starts_with(&format!("Approval {id} ")))
+        .expect("approval message");
+    asked.body["reply_markup"]["inline_keyboard"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["text"] == label)
+        .unwrap()["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn message_of(root: &Path, id: i64) -> i64 {
+    query_i64(
+        root,
+        &format!("SELECT message_id FROM telegram_approvals WHERE approval_id={id}"),
+    )
+}
+
+fn answers(server: &FakeTelegram) -> Vec<String> {
+    server
+        .calls()
+        .into_iter()
+        .filter(|c| c.method == "AnswerCallbackQuery")
+        .map(|c| c.body["text"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+fn edits(server: &FakeTelegram) -> Vec<String> {
+    server
+        .calls()
+        .into_iter()
+        .filter(|c| c.method == "EditMessageText")
+        .map(|c| text_of(&c))
+        .collect()
+}
+
+fn wake_tasks(root: &Path) -> i64 {
+    query_i64(
+        root,
+        "SELECT count(*) FROM tasks WHERE prompt LIKE 'Approval %'",
+    )
+}
+
+/// Ticket 17, criterion 1: the approval reaches the phone with Yes/No buttons;
+/// Yes from an allowed user decides it once, recorded with who, how and when,
+/// and wakes the agent once; later presses only show the outcome.
+#[test]
+fn approval_from_phone_unlocks_the_action() {
+    let root = tempdir().unwrap();
+    setup(root.path(), &[("tester", None, "ok", 0)], "");
+    ask(root.path(), "Publish the site?\u{202E}gnihton");
+
+    let first = fake(vec![]);
+    assert_ok(&run_once(root.path(), &first));
+    let asked = first.sent();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].body["chat_id"], json!(123));
+    assert_eq!(
+        text_of(&asked[0]),
+        "Approval 1 (ask_user) from tester:\n\nPublish the site? gnihton"
+    );
+    let yes = button(&first, 1, "Yes");
+    let no = button(&first, 1, "No");
+    assert!(
+        yes.starts_with("a:1:y:") && no.starts_with("a:1:n:"),
+        "{yes} {no}"
+    );
+    assert!(yes.len() <= 64, "Telegram limits callback data to 64 bytes");
+    let message = message_of(root.path(), 1);
+
+    let second = fake(vec![press(10, 42, 123, message, &yes)]);
+    assert_ok(&run_once(root.path(), &second));
+    assert_eq!(answers(&second), vec!["Approval 1 approved."]);
+    let edited = edits(&second);
+    assert_eq!(edited.len(), 1, "{edited:?}");
+    assert!(
+        edited[0].contains("approved by telegram:42 (@phone) via telegram at 20"),
+        "{edited:?}"
+    );
+    assert_eq!(
+        query_text(
+            root.path(),
+            "SELECT status || '|' || decided_by || '|' || decided_via FROM approvals WHERE id=1"
+        ),
+        "approved|telegram:42 (@phone)|telegram"
+    );
+    assert_eq!(wake_tasks(root.path()), 1);
+    assert!(
+        query_text(
+            root.path(),
+            "SELECT prompt FROM tasks WHERE prompt LIKE 'Approval 1%'"
+        )
+        .contains("the user answered yes (telegram:42 (@phone) via telegram"),
+    );
+
+    // Yes again and No: nothing changes, the user sees the outcome.
+    let third = fake(vec![
+        press(11, 42, 123, message, &yes),
+        press(12, 42, 123, message, &no),
+    ]);
+    assert_ok(&run_once(root.path(), &third));
+    let replies = answers(&third);
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    for reply in &replies {
+        assert!(
+            reply.starts_with("Already decided: approved by telegram:42"),
+            "{reply}"
+        );
+    }
+    assert_eq!(wake_tasks(root.path()), 1, "one wake-up only");
+    assert_eq!(
+        query_text(root.path(), "SELECT status FROM approvals WHERE id=1"),
+        "approved"
+    );
+    assert!(third.sent().is_empty(), "the approval is not sent again");
+}
+
+/// Decided at the terminal first: the Telegram message shows the outcome and
+/// drops its buttons; a later press changes nothing and wakes nobody.
+#[test]
+fn approval_decided_at_the_terminal_is_shown_and_not_redone() {
+    let root = tempdir().unwrap();
+    setup(root.path(), &[("tester", None, "ok", 0)], "");
+    ask(root.path(), "Delete the draft?");
+    let first = fake(vec![]);
+    assert_ok(&run_once(root.path(), &first));
+    let yes = button(&first, 1, "Yes");
+    let message = message_of(root.path(), 1);
+    assert_ok(&falcon_cli(root.path(), &["deny", "1"]));
+
+    let second = fake(vec![]);
+    assert_ok(&run_once(root.path(), &second));
+    let edited = edits(&second);
+    assert_eq!(edited.len(), 1, "{edited:?}");
+    assert!(edited[0].contains("denied by "), "{edited:?}");
+    assert!(edited[0].contains("via terminal"), "{edited:?}");
+    let call = second
+        .calls()
+        .into_iter()
+        .find(|c| c.method == "EditMessageText")
+        .unwrap();
+    assert!(call.body.get("reply_markup").is_none(), "no buttons left");
+
+    let third = fake(vec![press(10, 42, 123, message, &yes)]);
+    assert_ok(&run_once(root.path(), &third));
+    let replies = answers(&third);
+    assert!(
+        replies[0].starts_with("Already decided: denied by "),
+        "{replies:?}"
+    );
+    assert_eq!(wake_tasks(root.path()), 1, "only the terminal's wake-up");
+    assert_eq!(
+        query_text(root.path(), "SELECT decided_via FROM approvals WHERE id=1"),
+        "terminal"
+    );
+}
+
+/// Presses from users outside the allowlist, with data copied to another
+/// approval or chat, on another message, or made up, decide nothing.
+#[test]
+fn forged_or_foreign_presses_decide_nothing() {
+    let root = tempdir().unwrap();
+    setup(root.path(), &[("tester", None, "ok", 0)], "");
+    ask(root.path(), "First?");
+    ask(root.path(), "Second?");
+    let first = fake(vec![]);
+    assert_ok(&run_once(root.path(), &first));
+    assert_eq!(first.sent().len(), 2);
+    let yes = button(&first, 1, "Yes");
+    let signature = yes.rsplit(':').next().unwrap();
+    let message = message_of(root.path(), 1);
+    let other_message = message_of(root.path(), 2);
+
+    let second = fake(vec![
+        press(10, 99, 123, message, &yes),
+        press(11, 42, 123, other_message, &format!("a:2:y:{signature}")),
+        press(12, 42, 999, message, &yes),
+        press(13, 42, 123, other_message, &yes),
+        press(14, 42, 123, message, "a:1:y:0000000000000000"),
+        press(15, 42, 123, message, "approve everything"),
+    ]);
+    assert_ok(&run_once(root.path(), &second));
+
+    let replies = answers(&second);
+    assert_eq!(replies.len(), 6, "{replies:?}");
+    assert_eq!(replies[0], "You are not allowed to answer.");
+    for reply in &replies[1..] {
+        assert_eq!(reply, "This button is not valid.");
+    }
+    assert_eq!(
+        query_i64(
+            root.path(),
+            "SELECT count(*) FROM approvals WHERE status='pending'"
+        ),
+        2
+    );
+    assert_eq!(wake_tasks(root.path()), 0);
+    assert!(edits(&second).is_empty());
+}
+
+/// Alerts: a failed task, a worker out of quota and an agent spending far
+/// more than its 7-day average each reach the notify chat once. History from
+/// before the first start and Telegram's own turns (already answered in their
+/// chat) give no alert.
+#[test]
+fn alerts_for_failure_quota_and_spending_are_sent_once() {
+    let root = tempdir().unwrap();
+    setup(root.path(), &[("tester", None, "ok", 0)], "");
+    assert_ok(&falcon_cli(root.path(), &["approvals"]));
+    sql(
+        root.path(),
+        "INSERT INTO tasks(id, agent, prompt, status) VALUES (1, 'tester', 'old', 'failed');",
+    );
+    let first = fake(vec![]);
+    assert_ok(&run_once(root.path(), &first));
+    assert!(first.sent().is_empty(), "{:?}", first.sent());
+
+    sql(
+        root.path(),
+        "INSERT INTO tasks(id, agent, prompt, status) VALUES (2, 'tester', 'job', 'failed');
+         INSERT INTO tasks(id, agent, prompt, status) VALUES (3, 'tester', 'chat', 'failed');
+         INSERT INTO telegram_tasks(task_id) VALUES (3);
+         INSERT INTO tasks(id, agent, prompt, status) VALUES (4, 'tester', 'big', 'completed');
+         INSERT INTO turns(id, task_id, prompt, response, worker, model, quota_exhausted)
+           VALUES (1, 4, 'big', '', 'claude', 'opus', 1);
+         INSERT INTO ledger(task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, ts)
+           VALUES (4, 1, 'tester', 'claude', 'opus', 6000, 0, 0, 1000, strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')),
+                  (4, 1, 'tester', 'claude', 'opus', 250000, 900000, 40000, 10000, strftime('%Y-%m-%dT%H:%M:%fZ','now'));",
+    );
+    let second = fake(vec![]);
+    assert_ok(&run_once(root.path(), &second));
+    let texts: Vec<String> = second.sent().iter().map(text_of).collect();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(
+        texts[0].contains("task 2 of agent tester failed"),
+        "{texts:?}"
+    );
+    assert!(
+        texts[1].contains("agent tester: worker claude (opus) reached its quota in task 4"),
+        "{texts:?}"
+    );
+    assert!(
+        texts[2].contains("agent tester used 300000 tokens today") && texts[2].contains("(1000)"),
+        "{texts:?}"
+    );
+    assert!(
+        second
+            .sent()
+            .iter()
+            .all(|c| c.body["chat_id"] == json!(123))
+    );
+
+    let third = fake(vec![]);
+    assert_ok(&run_once(root.path(), &third));
+    assert!(
+        third.sent().is_empty(),
+        "each alert once: {:?}",
+        third.sent()
+    );
+}
+
+/// Ticket 17, criterion 2: a routine with `report = "tokens"` queues the
+/// token summary of the last 24 hours, and `falcon telegram` sends it.
+#[test]
+fn daily_report_is_sent_by_a_routine() {
+    let root = tempdir().unwrap();
+    setup(
+        root.path(),
+        &[("tester", None, "ok", 0)],
+        "[[routines]]\nname='daily'\nreport='tokens'\nevery_seconds=3600\n",
+    );
+    assert_ok(&falcon_cli(
+        root.path(),
+        &["run", "--agent", "tester", "hi"],
+    ));
+    // The report covers the 24 hours before its scheduled time: move the turn
+    // safely inside that window.
+    sql(
+        root.path(),
+        "UPDATE ledger SET ts = strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 hours');",
+    );
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .arg("daemon")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let db = rusqlite::Connection::open(root.path().join("falcon.db")).unwrap();
+        let queued: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='notifications'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if queued == 1
+            && db
+                .query_row("SELECT count(*) FROM notifications", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+                == 1
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the routine queued no report");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert_eq!(
+        query_i64(root.path(), "SELECT count(*) FROM tasks"),
+        1,
+        "a report routine queues no task"
+    );
+
+    let server = fake(vec![]);
+    assert_ok(&run_once(root.path(), &server));
+    let sent = server.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let text = text_of(&sent[0]);
+    assert!(text.starts_with("Falcon tokens, 24 hours to "), "{text}");
+    assert!(
+        text.contains("tester: 1 turns, input 1, output 1, cache read 0, cache write 0"),
+        "{text}"
+    );
+    let again = fake(vec![]);
+    assert_ok(&run_once(root.path(), &again));
+    assert!(again.sent().is_empty(), "sent once");
+}
+
+/// A report routine has no agent or prompt and no webhook.
+#[test]
+fn report_routine_with_agent_or_webhook_is_refused() {
+    for (extra, expected) in [
+        (
+            "[[routines]]\nname='r'\nreport='tokens'\nagent='tester'\nprompt='x'\nevery_seconds=60\n",
+            "has no agent or prompt",
+        ),
+        (
+            "[[routines]]\nname='r'\nreport='tokens'\nwebhook_token_env='X'\n",
+            "not from a webhook",
+        ),
+        (
+            "[[routines]]\nname='r'\nreport='money'\nevery_seconds=60\n",
+            "report must be \"tokens\"",
+        ),
+    ] {
+        let root = tempdir().unwrap();
+        setup(root.path(), &[("tester", None, "ok", 0)], extra);
+        let mut daemon = Command::new(env!("CARGO_BIN_EXE_falcon"))
+            .current_dir(root.path())
+            .arg("daemon")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = daemon.kill();
+                panic!("daemon accepted {extra}");
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let output = daemon.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{stderr}"
+        );
+    }
+}
+
+/// The notify chat must be one of the configured chats.
+#[test]
+fn notify_chat_outside_the_topics_is_refused() {
+    let root = tempdir().unwrap();
+    setup(root.path(), &[("tester", None, "ok", 0)], "");
+    let config = fs::read_to_string(root.path().join("falcon.toml")).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        config.replace(
+            "allowed_users=[42]\n",
+            "allowed_users=[42]\nnotify={chat_id=777}\n",
+        ),
+    )
+    .unwrap();
+    let server = fake(vec![]);
+    let output = run_once(root.path(), &server);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("notify chat_id"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

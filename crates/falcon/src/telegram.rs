@@ -18,9 +18,12 @@ use std::{
 use teloxide::{
     ApiError, RequestError,
     prelude::*,
-    types::{ChatId, MessageId, ThreadId, Update, UpdateKind},
+    types::{AllowedUpdate, CallbackQuery, ChatId, MessageId, ThreadId, Update, UpdateKind},
 };
 use tokio::{sync::Semaphore, task::JoinSet};
+
+#[path = "telegram_notify.rs"]
+mod notify;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 /// Errors inside turn tasks: plain text, already free of the token.
@@ -53,7 +56,16 @@ struct Telegram {
     /// Turns of different topics that may run at the same time.
     #[serde(default = "default_parallel_turns")]
     max_parallel_turns: usize,
+    /// Where approvals, alerts and reports go; default: the first topic.
+    notify: Option<notify::Target>,
+    #[serde(default = "notify::default_spend_factor")]
+    spend_alert_factor: f64,
+    #[serde(default = "notify::default_spend_min_tokens")]
+    spend_alert_min_tokens: u64,
 }
+
+/// How often approvals, alerts and notifications are checked while polling.
+const NOTIFY_EVERY: Duration = Duration::from_secs(2);
 
 fn default_parallel_turns() -> usize {
     4
@@ -119,6 +131,16 @@ fn run(root: &Path, once: bool, test_url: Option<&str>) -> Result<()> {
     }
     // The endpoint only changes with an explicit flag: an inherited environment
     // variable must not be able to send the token elsewhere.
+    let notify = telegram.notify.unwrap_or(notify::Target {
+        chat_id: telegram.topics[0].chat_id,
+        thread_id: telegram.topics[0].thread_id,
+    });
+    if !telegram.topics.iter().any(|t| t.chat_id == notify.chat_id) {
+        return Err("telegram notify chat_id must be the chat of a configured topic".into());
+    }
+    if !telegram.spend_alert_factor.is_finite() || telegram.spend_alert_factor < 1.0 {
+        return Err("telegram spend_alert_factor must be a number of at least 1".into());
+    }
     let api_url = match test_url {
         Some(value) => {
             let url = url::Url::parse(value).map_err(|_| "invalid test endpoint")?;
@@ -141,6 +163,7 @@ fn run(root: &Path, once: bool, test_url: Option<&str>) -> Result<()> {
     let (mut db, db_path) = crate::core::database(root)?;
     let _lock = lock_instance(&db_path)?;
     prepare(&db)?;
+    let secret = notify::prepare(&db)?;
     let interrupted = interrupt_turns(&mut db)?;
     if interrupted > 0 {
         eprintln!("falcon: telegram: {interrupted} turn(s) interrupted by an earlier stop");
@@ -160,6 +183,12 @@ fn run(root: &Path, once: bool, test_url: Option<&str>) -> Result<()> {
         turns: Semaphore::new(telegram.max_parallel_turns),
         busy: Mutex::new(HashSet::new()),
         once,
+        notify: (notify.chat_id, notify.thread_id),
+        alerts: notify::Alerts {
+            spend_factor: telegram.spend_alert_factor,
+            spend_min_tokens: telegram.spend_alert_min_tokens,
+        },
+        secret,
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -231,6 +260,11 @@ struct Shared {
     turns: Semaphore,
     busy: Mutex<HashSet<Route>>,
     once: bool,
+    /// Where approvals, alerts and reports go.
+    notify: Route,
+    alerts: notify::Alerts,
+    /// Key of the approval buttons' HMAC.
+    secret: [u8; 32],
 }
 
 impl Shared {
@@ -304,10 +338,15 @@ async fn serve(shared: Arc<Shared>) -> Result<()> {
             updates = fetch(&shared, offset) => updates?,
             _ = stop.wait() => return shutdown(&shared),
         };
-        store(&shared, updates, &mut offset)?;
+        let presses = store(&shared, updates, &mut offset)?;
+        for press in presses {
+            notify::press(&shared, press).await;
+        }
+        notify::tick(&shared).await;
         loop {
             dispatch(&shared, &mut tasks, &mut tried)?;
             if tasks.is_empty() {
+                notify::tick(&shared).await;
                 return Ok(());
             }
             tokio::select! {
@@ -316,11 +355,22 @@ async fn serve(shared: Arc<Shared>) -> Result<()> {
             }
         }
     }
+    let mut ticker = tokio::time::interval(NOTIFY_EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The long poll survives the other branches: a tick does not restart it.
+    let mut polling = std::pin::pin!(fetch(&shared, offset));
     loop {
         dispatch(&shared, &mut tasks, &mut tried)?;
         tokio::select! {
-            updates = fetch(&shared, offset) => store(&shared, updates?, &mut offset)?,
+            updates = &mut polling => {
+                let presses = store(&shared, updates?, &mut offset)?;
+                polling.set(fetch(&shared, offset));
+                for press in presses {
+                    notify::press(&shared, press).await;
+                }
+            }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            _ = ticker.tick() => notify::tick(&shared).await,
             _ = stop.wait() => return shutdown(&shared),
         }
     }
@@ -342,6 +392,7 @@ async fn fetch(shared: &Shared, offset: i32) -> Result<Vec<Update>> {
             .bot
             .get_updates()
             .offset(offset)
+            .allowed_updates([AllowedUpdate::Message, AllowedUpdate::CallbackQuery])
             .timeout(if shared.once { 0 } else { 30 })
             .send()
             .await;
@@ -398,10 +449,12 @@ fn definitive(error: &RequestError) -> bool {
     }
 }
 
-/// Saves routed messages from allowed users and advances the offset, atomically.
-fn store(shared: &Shared, updates: Vec<Update>, offset: &mut i32) -> Result<()> {
+/// Saves routed messages from allowed users and advances the offset,
+/// atomically; returns the button presses, handled after the commit.
+fn store(shared: &Shared, updates: Vec<Update>, offset: &mut i32) -> Result<Vec<CallbackQuery>> {
+    let mut presses = Vec::new();
     if updates.is_empty() {
-        return Ok(());
+        return Ok(presses);
     }
     let mut db = shared.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -411,8 +464,13 @@ fn store(shared: &Shared, updates: Vec<Update>, offset: &mut i32) -> Result<()> 
             i32::try_from(update.id.0.saturating_add(1))
                 .map_err(|_| "Telegram update offset overflow")?,
         );
-        let UpdateKind::Message(message) = update.kind else {
-            continue;
+        let message = match update.kind {
+            UpdateKind::Message(message) => message,
+            UpdateKind::CallbackQuery(press) => {
+                presses.push(press);
+                continue;
+            }
+            _ => continue,
         };
         let (Some(user), Some(prompt)) = (message.from.as_ref(), message.text()) else {
             continue;
@@ -440,7 +498,7 @@ fn store(shared: &Shared, updates: Vec<Update>, offset: &mut i32) -> Result<()> 
     tx.execute("UPDATE telegram_offset SET offset=?1 WHERE id=1", [next])?;
     tx.commit()?;
     *offset = next;
-    Ok(())
+    Ok(presses)
 }
 
 /// Starts the oldest waiting message of every idle topic.
@@ -564,6 +622,12 @@ async fn turn(shared: &Arc<Shared>, row: &Row, preview: &mut Preview) -> String 
         let result = crate::core::run_observed(&root, &agent, &prompt, &mut |task_id| {
             let saved = Connection::open(&db_path).and_then(|db| {
                 db.busy_timeout(Duration::from_secs(5))?;
+                // telegram_tasks outlives the inbox row: alerts skip turns
+                // whose failure was already answered in their own chat.
+                db.execute(
+                    "INSERT OR IGNORE INTO telegram_tasks(task_id) VALUES (?1)",
+                    [task_id],
+                )?;
                 db.execute(
                     "UPDATE telegram_inbox SET task_id=?1 WHERE update_id=?2",
                     params![task_id, update_id],
