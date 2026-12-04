@@ -27,6 +27,8 @@ mod routines;
     feature = "worker-agy"
 ))]
 mod sandbox;
+#[cfg(feature = "core")]
+mod setup;
 #[cfg(feature = "sites")]
 mod sites;
 #[cfg(feature = "core")]
@@ -73,13 +75,19 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "core")]
+    match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "init" => return setup::init(std::path::Path::new("."), rest),
+        [cmd] if cmd == "doctor" => return setup::doctor(std::path::Path::new(".")),
+        _ => {}
+    }
     // Before any thread starts: secrets from keytwig, so the loop key can be one of them.
     #[cfg(feature = "twig")]
     twig::prepare(std::path::Path::new("."))?;
     // Before any thread starts: no command-line worker may inherit the loop API key.
     #[cfg(feature = "worker-loop")]
     worker_loop::capture_key(std::path::Path::new("."));
-    let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "core")]
         [cmd, rest @ ..] if cmd == "__supervise" => supervisor::run(rest),
@@ -141,6 +149,6 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
             print!("{}", queue::status(std::path::Path::new("."))?);
             Ok(())
         }
-        _ => Err("usage: falcon --version | falcon run --agent <name> <prompt>".into()),
+        _ => Err("usage: falcon --version | falcon init [--install-deps] | falcon doctor | falcon run --agent <name> <prompt>".into()),
     }
 }

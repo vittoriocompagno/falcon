@@ -23,7 +23,6 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 /// Protocol versions this server speaks; the newest one is offered by default.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /// Default output cap, in estimated tokens.
-const DEFAULT_OUTPUT_CAP_TOKENS: usize = 8_000;
 /// Token estimate: one token per four bytes of UTF-8 text, rounded up.
 const BYTES_PER_TOKEN: usize = 4;
 /// Maximum JSON-RPC input line size, excluding the newline.
@@ -163,7 +162,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             output_dir: output_dir.clone(),
             cap_bytes: config
                 .mcp_output_cap_tokens
-                .unwrap_or(DEFAULT_OUTPUT_CAP_TOKENS)
+                .unwrap_or(crate::core::DEFAULT_MCP_OUTPUT_CAP_TOKENS)
                 .saturating_mul(BYTES_PER_TOKEN),
         },
         output: Output {
@@ -172,7 +171,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             owned: RefCell::new(Vec::new()),
             cap_bytes: config
                 .mcp_output_cap_tokens
-                .unwrap_or(DEFAULT_OUTPUT_CAP_TOKENS)
+                .unwrap_or(crate::core::DEFAULT_MCP_OUTPUT_CAP_TOKENS)
                 .saturating_mul(BYTES_PER_TOKEN),
         },
         opened: Vec::new(),

@@ -100,7 +100,7 @@ pub(crate) fn main(root: &Path, args: &[String]) -> Result<()> {
     run(root, once, test_url)
 }
 
-fn run(root: &Path, once: bool, test_url: Option<&str>) -> Result<()> {
+fn load_validated(root: &Path) -> Result<(Telegram, notify::Target)> {
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
     let telegram = config.telegram;
     if telegram.allowed_users.is_empty() || telegram.topics.is_empty() {
@@ -129,8 +129,6 @@ fn run(root: &Path, once: bool, test_url: Option<&str>) -> Result<()> {
             return Err("telegram topics and agents must be unique".into());
         }
     }
-    // The endpoint only changes with an explicit flag: an inherited environment
-    // variable must not be able to send the token elsewhere.
     let notify = telegram.notify.unwrap_or(notify::Target {
         chat_id: telegram.topics[0].chat_id,
         thread_id: telegram.topics[0].thread_id,
@@ -141,6 +139,25 @@ fn run(root: &Path, once: bool, test_url: Option<&str>) -> Result<()> {
     if !telegram.spend_alert_factor.is_finite() || telegram.spend_alert_factor < 1.0 {
         return Err("telegram spend_alert_factor must be a number of at least 1".into());
     }
+    Ok((telegram, notify))
+}
+
+pub(crate) fn check_config(root: &Path) -> Result<()> {
+    load_validated(root).map(|_| ())
+}
+
+pub(crate) fn recommended_thresholds() -> (usize, f64, u64) {
+    (
+        default_parallel_turns(),
+        notify::default_spend_factor(),
+        notify::default_spend_min_tokens(),
+    )
+}
+
+fn run(root: &Path, once: bool, test_url: Option<&str>) -> Result<()> {
+    let (telegram, notify) = load_validated(root)?;
+    // The endpoint only changes with an explicit flag: an inherited environment
+    // variable must not be able to send the token elsewhere.
     let api_url = match test_url {
         Some(value) => {
             let url = url::Url::parse(value).map_err(|_| "invalid test endpoint")?;

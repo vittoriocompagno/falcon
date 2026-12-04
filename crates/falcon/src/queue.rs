@@ -19,10 +19,10 @@ struct QueueConfig {
     #[serde(default = "default_attempts")]
     max_attempts: u32,
 }
-fn default_lease() -> u64 {
+pub(crate) fn default_lease() -> u64 {
     45
 }
-fn default_attempts() -> u32 {
+pub(crate) fn default_attempts() -> u32 {
     3
 }
 fn database(root: &Path) -> Result<(Connection, PathBuf)> {

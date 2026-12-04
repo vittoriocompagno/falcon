@@ -25,10 +25,10 @@ struct LoopConfig {
     #[serde(default = "default_response_bytes")]
     max_response_bytes: u64,
 }
-fn default_idle() -> u64 {
+pub(crate) fn default_idle() -> u64 {
     900
 }
-fn default_tokens() -> i64 {
+pub(crate) fn default_tokens() -> i64 {
     32000
 }
 /// The variable the loop worker reads when `api_key_env` is not set.
