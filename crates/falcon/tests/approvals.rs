@@ -446,3 +446,19 @@ fn approvals_list_strips_bidirectional_controls() {
         assert!(!list.contains(c), "{c:?} in {list:?}");
     }
 }
+
+/// M14-3: zero-width characters (U+200B-U+200D, U+2060, U+FEFF) can hide text
+/// in a question; they are shown as spaces too.
+#[test]
+fn approvals_list_strips_zero_width_characters() {
+    let root = root(&[("capofila", "x", 0)]);
+    Session::start(root.path(), "capofila", None).call(
+        "ask_user",
+        json!({"question": "delete\u{200B}all\u{FEFF} files\u{200C}\u{200D}\u{2060}?"}),
+    );
+    let list = stdout(&falcon(&root, "x", &["approvals"]));
+    assert!(list.contains("delete all  files"), "{list:?}");
+    for c in ['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}'] {
+        assert!(!list.contains(c), "{c:?} in {list:?}");
+    }
+}

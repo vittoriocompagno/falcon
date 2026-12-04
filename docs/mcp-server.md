@@ -83,7 +83,7 @@ State lives in the `delegations` table of the Falcon database: sender (the owner
 `ask_user(question)` is always listed. It records an approval request in the `approvals` table (agent, the session's task, kind, question, payload, status `pending`) and tells the model to end its turn. A request has no deadline: it stays pending across daemon restarts until the user answers from the terminal:
 
 ```
-falcon approvals        # pending requests: id, agent, kind, time, question (control characters shown as spaces)
+falcon approvals        # pending requests: id, agent, kind, time, question (control, bidirectional and zero-width characters shown as spaces)
 falcon approve <id>     # yes
 falcon deny <id>        # no
 ```
