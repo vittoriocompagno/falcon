@@ -6,6 +6,8 @@ Falcon runs AI agents on your own machine with your own subscriptions (Codex, Cl
 
 Status: early development. Linux and macOS only.
 
+See the [first-run guide](docs/first-run.md) for `falcon init` and `falcon doctor`.
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).

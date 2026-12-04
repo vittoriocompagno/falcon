@@ -79,11 +79,11 @@ fn enabled() -> bool {
     true
 }
 
-fn default_context_tokens() -> usize {
+pub(crate) fn default_context_tokens() -> usize {
     2_000
 }
 
-fn default_context_results() -> u32 {
+pub(crate) fn default_context_results() -> u32 {
     5
 }
 
@@ -91,7 +91,7 @@ fn default_memtwig_command() -> Vec<String> {
     vec!["memtwig".into(), "mcp".into()]
 }
 
-fn default_memtwig_timeout() -> u64 {
+pub(crate) fn default_memtwig_timeout() -> u64 {
     10
 }
 

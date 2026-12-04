@@ -102,11 +102,11 @@ impl Default for Settings {
     }
 }
 
-fn default_max_files() -> usize {
+pub(crate) fn default_max_files() -> usize {
     DEFAULT_MAX_FILES
 }
 
-fn default_max_bytes() -> u64 {
+pub(crate) fn default_max_bytes() -> u64 {
     DEFAULT_MAX_BYTES
 }
 

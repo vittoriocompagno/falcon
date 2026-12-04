@@ -11,7 +11,6 @@
 #[cfg(feature = "mcp")]
 use crate::mcp::{Context, Outcome, Tool};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-#[cfg(feature = "mcp")]
 use serde::Deserialize;
 #[cfg(feature = "mcp")]
 use serde_json::{Value, json};
@@ -194,22 +193,18 @@ fn close(tx: &Transaction<'_>, id: i64, status: &str, outcome: &str) -> Result<(
 }
 
 /// Default `max_delegation_depth` when `[plane]` or the key is missing.
-#[cfg(feature = "mcp")]
 const DEFAULT_MAX_DEPTH: i64 = 3;
 
 /// Default `max_delegations_per_task` when `[plane]` or the key is missing.
-#[cfg(feature = "mcp")]
 const DEFAULT_MAX_DELEGATIONS: i64 = 5;
 
 /// The part of `falcon.toml` this module reads.
-#[cfg(feature = "mcp")]
 #[derive(Deserialize)]
 struct File {
     plane: Option<Plane>,
 }
 
 /// `[plane]` in `falcon.toml`.
-#[cfg(feature = "mcp")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plane {
@@ -219,7 +214,6 @@ struct Plane {
     max_delegations_per_task: i64,
 }
 
-#[cfg(feature = "mcp")]
 impl Default for Plane {
     fn default() -> Self {
         Self {
@@ -229,22 +223,28 @@ impl Default for Plane {
     }
 }
 
-#[cfg(feature = "mcp")]
-fn default_max_depth() -> i64 {
+pub(crate) fn default_max_depth() -> i64 {
     DEFAULT_MAX_DEPTH
 }
 
-#[cfg(feature = "mcp")]
-fn default_max_delegations() -> i64 {
+pub(crate) fn default_max_delegations() -> i64 {
     DEFAULT_MAX_DELEGATIONS
 }
 
-/// The `[plane]` limits, checked: both at least 1.
+pub(crate) fn check_config(text: &str) -> bool {
+    parse_limits(text).is_ok()
+}
+
 #[cfg(feature = "mcp")]
 fn limits(root: &Path) -> std::result::Result<Plane, String> {
     let text = std::fs::read_to_string(root.join("falcon.toml"))
         .map_err(|_| "cannot read falcon.toml".to_owned())?;
-    let file: File = toml::from_str(&text)
+    parse_limits(&text)
+}
+
+/// The `[plane]` limits, checked: both at least 1.
+fn parse_limits(text: &str) -> std::result::Result<Plane, String> {
+    let file: File = toml::from_str(text)
         .map_err(|e| format!("invalid [plane] section in falcon.toml: {}", e.message()))?;
     let plane = file.plane.unwrap_or_default();
     for (key, value) in [

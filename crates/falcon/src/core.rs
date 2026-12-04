@@ -10,9 +10,9 @@ use serde::Deserialize;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Deserialize)]
-struct Config {
+pub(crate) struct Config {
     database: PathBuf,
-    agents_dir: PathBuf,
+    pub(crate) agents_dir: PathBuf,
     #[serde(default = "default_timeout")]
     worker_timeout_seconds: u64,
     /// Starts Falcon's MCP server in every worker session (`mcp` feature).
@@ -21,13 +21,14 @@ struct Config {
     /// Checked here so every command refuses a cap the MCP server would refuse.
     mcp_output_cap_tokens: Option<usize>,
 }
-fn default_timeout() -> u64 {
+pub(crate) fn default_timeout() -> u64 {
     120
 }
 
 /// Smallest `mcp_output_cap_tokens`: below it the `skill_load` excerpt and the
 /// `output_read` chunks no longer fit, and saved outputs become unreadable.
 pub(crate) const MIN_MCP_OUTPUT_CAP_TOKENS: usize = 1_000;
+pub(crate) const DEFAULT_MCP_OUTPUT_CAP_TOKENS: usize = 8_000;
 
 pub(crate) fn check_output_cap(tokens: Option<usize>) -> Result<()> {
     match tokens {
@@ -39,7 +40,7 @@ pub(crate) fn check_output_cap(tokens: Option<usize>) -> Result<()> {
     }
 }
 
-fn load_config(root: &Path) -> Result<Config> {
+pub(crate) fn load_config(root: &Path) -> Result<Config> {
     let config: Config = toml::from_str(&fs::read_to_string(root.join("falcon.toml"))?)?;
     check_output_cap(config.mcp_output_cap_tokens)?;
     Ok(config)
@@ -47,20 +48,20 @@ fn load_config(root: &Path) -> Result<Config> {
 
 /// One subscription an agent can run on: which CLI and model.
 #[derive(Deserialize)]
-struct WorkerSpec {
-    worker: String,
+pub(crate) struct WorkerSpec {
+    pub(crate) worker: String,
     model: String,
     mcp: Option<bool>,
     response_file: Option<PathBuf>,
-    command: Option<PathBuf>,
+    pub(crate) command: Option<PathBuf>,
     #[cfg(feature = "worker-agy")]
-    binary: Option<PathBuf>,
+    pub(crate) binary: Option<PathBuf>,
 }
 
 /// `agent.toml`: the primary worker at top level, then `[[failover]]` entries tried
 /// in order when the previous worker reports an exhausted quota.
 #[derive(Deserialize)]
-struct Agent {
+pub(crate) struct Agent {
     #[serde(flatten)]
     primary: WorkerSpec,
     #[serde(default)]
@@ -88,7 +89,7 @@ impl Agent {
         Ok(())
     }
 
-    fn chain(&self) -> impl Iterator<Item = &WorkerSpec> {
+    pub(crate) fn chain(&self) -> impl Iterator<Item = &WorkerSpec> {
         std::iter::once(&self.primary).chain(&self.failover)
     }
 }
@@ -156,18 +157,28 @@ pub(crate) fn single_component(agent_name: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_agent(root: &Path, name: &str) -> Result<()> {
+    checked_agent(root, name).map(|_| ())
+}
+
+pub(crate) fn checked_agent(root: &Path, name: &str) -> Result<Agent> {
     single_component(name)?;
     let config = load_config(root)?;
     if config.mcp && !cfg!(feature = "mcp") {
         return Err("mcp = true requires a Falcon built with the mcp feature".into());
     }
     let dir = root.join(&config.agents_dir).join(name);
-    let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
+    let agent = load_agent(&dir)?;
     agent.validate()?;
     validate_mcp(&agent, config.mcp)?;
     // Workers read the instructions at run time; check them now so the task cannot fail later.
     read_instructions(&dir)?;
-    Ok(())
+    Ok(agent)
+}
+
+fn load_agent(dir: &Path) -> Result<Agent> {
+    Ok(toml::from_str(&fs::read_to_string(
+        dir.join("agent.toml"),
+    )?)?)
 }
 
 /// The agent's instructions; a missing file is reported with its path.
@@ -233,7 +244,7 @@ pub(crate) fn run_worker(root: &Path, agent_name: &str, prompt: &str, task_id: i
         let config = load_config(root)?;
         let dir = root.join(&config.agents_dir).join(agent_name);
         let instructions = read_instructions(&dir)?;
-        let agent: Agent = toml::from_str(&fs::read_to_string(dir.join("agent.toml"))?)?;
+        let agent = load_agent(&dir)?;
         agent.validate()?;
         let mcp = McpServer::configured(&config, root, agent_name)?;
         validate_mcp(&agent, mcp.is_some())?;

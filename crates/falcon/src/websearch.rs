@@ -106,7 +106,7 @@ impl Default for Settings {
     }
 }
 
-fn default_searxng_url() -> String {
+pub(crate) fn default_searxng_url() -> String {
     "http://127.0.0.1:8888".into()
 }
 

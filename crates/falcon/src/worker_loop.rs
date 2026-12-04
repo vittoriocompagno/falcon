@@ -25,10 +25,10 @@ struct LoopConfig {
     #[serde(default = "default_response_bytes")]
     max_response_bytes: u64,
 }
-fn default_idle() -> u64 {
+pub(crate) fn default_idle() -> u64 {
     900
 }
-fn default_tokens() -> i64 {
+pub(crate) fn default_tokens() -> i64 {
     32000
 }
 /// The variable the loop worker reads when `api_key_env` is not set.
@@ -36,7 +36,7 @@ const DEFAULT_KEY: &str = "FALCON_LOOP_API_KEY";
 fn default_key() -> String {
     DEFAULT_KEY.into()
 }
-fn default_response_bytes() -> u64 {
+pub(crate) fn default_response_bytes() -> u64 {
     1024 * 1024
 }
 fn config(root: &Path) -> Result<Option<LoopConfig>> {
