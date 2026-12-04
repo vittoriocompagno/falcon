@@ -161,6 +161,14 @@ fn setup(twig: &str, memtwig_mode: &str, probe: bool) -> TempDir {
         ),
     )
     .unwrap();
+    // The Codex worker runs only under Bubblewrap: on macOS `auto` picks
+    // Seatbelt, which refuses it, so the test turns the sandbox off there, as
+    // a macOS user must.
+    if cfg!(target_os = "macos") {
+        let config = path.join("falcon.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(config, format!("{text}\n[sandbox]\nmode = 'off'\n")).unwrap();
+    }
     root
 }
 

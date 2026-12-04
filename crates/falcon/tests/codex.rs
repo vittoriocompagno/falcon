@@ -4,6 +4,14 @@ use rusqlite::Connection;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 use tempfile::tempdir;
 
+/// The Codex worker runs only under Bubblewrap (Linux): Seatbelt cannot give
+/// it a private copy of `~/.codex`, so on macOS these tests choose
+/// `[sandbox] mode = "off"`, as a macOS user must.
+#[cfg(target_os = "macos")]
+const SANDBOX: &str = "\n[sandbox]\nmode = 'off'\n";
+#[cfg(not(target_os = "macos"))]
+const SANDBOX: &str = "";
+
 #[test]
 fn codex_app_server_provides_response_instructions_and_full_usage() {
     let root = tempdir().unwrap();
@@ -11,7 +19,7 @@ fn codex_app_server_provides_response_instructions_and_full_usage() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.path().join("falcon.toml"),
-        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+        format!("database = 'falcon.db'\nagents_dir = 'agents'\n{SANDBOX}"),
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Say BLUE").unwrap();
@@ -81,7 +89,7 @@ fn codex_missing_usage_fails_without_inventing_ledger_tokens() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.path().join("falcon.toml"),
-        "database = 'falcon.db'\nagents_dir = 'agents'\n",
+        format!("database = 'falcon.db'\nagents_dir = 'agents'\n{SANDBOX}"),
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
@@ -130,7 +138,7 @@ fn codex_failed_turn_keeps_usage_with_unknown_cache_write() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.path().join("falcon.toml"),
-        "database='falcon.db'\nagents_dir='agents'\n",
+        format!("database='falcon.db'\nagents_dir='agents'\n{SANDBOX}"),
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
@@ -172,7 +180,9 @@ fn codex_after_usage(tail: &str, timeout: u64) -> (bool, Option<(String, i64, i6
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.path().join("falcon.toml"),
-        format!("database='falcon.db'\nagents_dir='agents'\nworker_timeout_seconds={timeout}\n"),
+        format!(
+            "database='falcon.db'\nagents_dir='agents'\nworker_timeout_seconds={timeout}\n{SANDBOX}"
+        ),
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
@@ -237,7 +247,7 @@ fn codex_failed_turn_without_usage_reports_the_turn_error() {
     fs::create_dir_all(&agent).unwrap();
     fs::write(
         root.path().join("falcon.toml"),
-        "database='falcon.db'\nagents_dir='agents'\n",
+        format!("database='falcon.db'\nagents_dir='agents'\n{SANDBOX}"),
     )
     .unwrap();
     fs::write(agent.join("AGENTS.md"), "Instructions").unwrap();
@@ -269,4 +279,44 @@ send({'method':'turn/completed','params':{'threadId':'t','turn':{'id':'u','statu
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("usageLimitExceeded"), "{stderr}");
+}
+
+/// On macOS `auto` picks Seatbelt, which refuses the Codex worker before it
+/// starts; the message tells the user what to do.
+#[cfg(target_os = "macos")]
+#[test]
+fn codex_is_refused_under_seatbelt() {
+    let root = tempdir().unwrap();
+    let agent = root.path().join("agents/tester");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        root.path().join("falcon.toml"),
+        "database = 'falcon.db'\nagents_dir = 'agents'\n[sandbox]\nmode = 'auto'\n",
+    )
+    .unwrap();
+    fs::write(agent.join("AGENTS.md"), "Say BLUE").unwrap();
+    let server = root.path().join("server");
+    fs::write(&server, "#!/bin/sh\ntouch started\nexit 1\n").unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        agent.join("agent.toml"),
+        format!(
+            "worker = 'codex'\nmodel = 'gpt-test'\ncommand = '{}'\n",
+            server.display()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_falcon"))
+        .current_dir(root.path())
+        .args(["run", "--agent", "tester", "hi"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the codex worker needs Bubblewrap"),
+        "{stderr}"
+    );
+    assert!(!root.path().join("started").exists());
+    assert!(!root.path().join("work/tester/started").exists());
 }

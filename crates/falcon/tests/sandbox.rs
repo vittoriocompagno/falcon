@@ -107,6 +107,21 @@ struct Setup {
     _listener: UnixListener,
 }
 
+/// The real Python interpreter, found on the test's `PATH` and resolved: the
+/// worker's `PATH` holds only the root and the system folders, and on macOS
+/// `/usr/bin/python3` is a launcher for the developer tools rather than
+/// Python itself.
+fn python() -> String {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join("python3"))
+        .find(|p| p.is_file())
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/usr/bin/env python3".into())
+}
+
 /// A Falcon root and, beside it, a home with SSH keys, a keytwig vault and a
 /// listening keytwig-like socket.
 fn setup(mode: &str) -> Setup {
@@ -148,7 +163,7 @@ fn setup(mode: &str) -> Setup {
     )
     .unwrap();
     let fake = root.join("claude");
-    fs::write(&fake, FAKE).unwrap();
+    fs::write(&fake, FAKE.replacen("/usr/bin/env python3", &python(), 1)).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     Setup {
         outside: base_path.join("outside.txt"),

@@ -184,9 +184,21 @@ send({{'method':'turn/completed','params':{{'threadId':'t1','turn':{{'id':'turn1
     )
     .unwrap();
 
+    // The Codex worker runs only under Bubblewrap: on macOS `auto` picks
+    // Seatbelt, which refuses it, so the test turns the sandbox off there, as
+    // a macOS user must.
+    if cfg!(target_os = "macos") {
+        let config = root.path().join("falcon.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(config, format!("{text}\n[sandbox]\nmode = 'off'\n")).unwrap();
+    }
+
     run_falcon(root.path());
 
-    let tools = fs::read_to_string(root.path().join("work/tester/tools.txt")).unwrap();
+    // In the sandbox's working directory, or the root without the sandbox.
+    let tools = fs::read_to_string(root.path().join("work/tester/tools.txt"))
+        .or_else(|_| fs::read_to_string(root.path().join("tools.txt")))
+        .unwrap();
     assert!(tools.lines().any(|line| line == "skill_load"), "{tools}");
     assert!(tools.lines().any(|line| line == "tools_open"), "{tools}");
     assert!(!root.path().join(".codex").exists());

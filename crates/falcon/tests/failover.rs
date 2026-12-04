@@ -203,6 +203,14 @@ fn codex_setup(error_info: &str) -> Setup {
         fs::read_to_string(&toml)
             .unwrap()
             .replacen("SERVER", &server.display().to_string(), 1);
+    // The Codex worker runs only under Bubblewrap: on macOS `auto` picks
+    // Seatbelt, which refuses it, so the test turns the sandbox off there, as
+    // a macOS user must.
+    if cfg!(target_os = "macos") {
+        let config = setup.path().join("falcon.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(config, format!("{text}\n[sandbox]\nmode = 'off'\n")).unwrap();
+    }
     fs::write(toml, text).unwrap();
     setup
 }

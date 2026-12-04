@@ -812,6 +812,14 @@ fn codex_partial_output_is_sent_as_draft_before_final_response() {
         "worker='codex'\nmodel='fake'\n",
     )
     .unwrap();
+    // The Codex worker runs only under Bubblewrap: on macOS `auto` picks
+    // Seatbelt, which refuses it, so the test turns the sandbox off there, as
+    // a macOS user must.
+    if cfg!(target_os = "macos") {
+        let config = root.path().join("falcon.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(config, format!("{text}\n[sandbox]\nmode = 'off'\n")).unwrap();
+    }
     let fake = root.path().join("codex");
     fs::write(&fake, r##"#!/usr/bin/env python3
 import json,sys,time
