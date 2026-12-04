@@ -33,12 +33,25 @@ struct Config {
 #[derive(Clone, Deserialize)]
 struct Routine {
     name: String,
+    #[serde(default)]
     agent: String,
+    #[serde(default)]
     prompt: String,
     every_seconds: Option<u64>,
     daily_utc: Option<String>,
     webhook_token_env: Option<String>,
+    /// `"tokens"`: instead of a task, queue a token summary of the last 24
+    /// hours for `falcon telegram` to send. No agent, no model turn.
+    report: Option<String>,
 }
+
+/// Messages for the user that `falcon telegram` sends to its notify chat:
+/// reports from routines and alerts. `key` makes each one unique.
+pub(crate) const NOTIFICATIONS: &str = "CREATE TABLE IF NOT EXISTS notifications (
+       id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, text TEXT NOT NULL,
+       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+       sent_at TEXT, failed TEXT, attempts INTEGER NOT NULL DEFAULT 0
+     );";
 struct Hook {
     routine: Routine,
     token: Vec<u8>,
@@ -65,14 +78,38 @@ pub(crate) fn start(root: &Path, database: &Path) -> Result<()> {
                 "routine names must be unique and contain only letters, digits, _ or -".into(),
             );
         }
-        crate::core::validate_agent(root, &routine.agent).map_err(|error| {
-            format!(
-                "routine {}: agent {} invalid: {error}",
-                routine.name, routine.agent
-            )
-        })?;
-        if routine.prompt.is_empty() {
-            return Err("routine prompt must not be empty".into());
+        if let Some(report) = &routine.report {
+            if report != "tokens" {
+                return Err(format!(
+                    "routine {}: report must be \"tokens\", not {report:?}",
+                    routine.name
+                )
+                .into());
+            }
+            if !routine.agent.is_empty() || !routine.prompt.is_empty() {
+                return Err(format!(
+                    "routine {}: a report routine has no agent or prompt",
+                    routine.name
+                )
+                .into());
+            }
+            if routine.webhook_token_env.is_some() {
+                return Err(format!(
+                    "routine {}: a report routine runs on a schedule, not from a webhook",
+                    routine.name
+                )
+                .into());
+            }
+        } else {
+            crate::core::validate_agent(root, &routine.agent).map_err(|error| {
+                format!(
+                    "routine {}: agent {} invalid: {error}",
+                    routine.name, routine.agent
+                )
+            })?;
+            if routine.prompt.is_empty() {
+                return Err("routine prompt must not be empty".into());
+            }
         }
         if routine.every_seconds == Some(0)
             || routine.every_seconds.is_some_and(|x| x > i64::MAX as u64)
@@ -270,13 +307,69 @@ fn enqueue_scheduled(path: &Path, routine: &Routine, at: i64) -> rusqlite::Resul
         "INSERT OR IGNORE INTO routine_runs(name,scheduled_at) VALUES (?1,?2)",
         params![routine.name, at],
     )?;
-    if inserted == 1 {
+    if inserted == 1 && routine.report.is_some() {
+        tx.execute_batch(NOTIFICATIONS)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO notifications(key,text) VALUES (?1,?2)",
+            params![
+                format!("report:{}:{at}", routine.name),
+                token_report(&tx, at)?
+            ],
+        )?;
+    } else if inserted == 1 {
         tx.execute(
             "INSERT INTO tasks(agent,prompt,status) VALUES (?1,?2,'queued')",
             params![routine.agent, routine.prompt],
         )?;
     }
     tx.commit()
+}
+
+/// Tokens per agent in the 24 hours before `at` (Unix seconds), from the ledger.
+fn token_report(db: &Connection, at: i64) -> rusqlite::Result<String> {
+    let mut statement = db.prepare(
+        "SELECT agent, count(DISTINCT turn_id), sum(input), sum(cache_read), sum(cache_write), sum(output)
+         FROM ledger
+         WHERE ts >= strftime('%Y-%m-%dT%H:%M:%fZ', ?1 - 86400, 'unixepoch')
+           AND ts < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, 'unixepoch')
+         GROUP BY agent ORDER BY agent",
+    )?;
+    let rows = statement
+        .query_map([at], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                [r.get::<_, i64>(2)?, r.get(3)?, r.get(4)?, r.get(5)?],
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let end: String = db.query_row(
+        "SELECT strftime('%Y-%m-%d %H:%M', ?1, 'unixepoch')",
+        [at],
+        |r| r.get(0),
+    )?;
+    let mut text = format!("Falcon tokens, 24 hours to {end} UTC\n");
+    if rows.is_empty() {
+        text.push_str("No turns.");
+        return Ok(text);
+    }
+    let mut total = [0i64; 4];
+    for (agent, turns, [input, cache_read, cache_write, output]) in &rows {
+        for (sum, value) in total
+            .iter_mut()
+            .zip([input, cache_read, cache_write, output])
+        {
+            *sum += value;
+        }
+        text.push_str(&format!(
+            "{agent}: {turns} turns, input {input}, output {output}, cache read {cache_read}, cache write {cache_write}\n"
+        ));
+    }
+    text.push_str(&format!(
+        "Total: input {}, output {}, cache read {}, cache write {}",
+        total[0], total[3], total[1], total[2]
+    ));
+    Ok(text)
 }
 fn same_token(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();

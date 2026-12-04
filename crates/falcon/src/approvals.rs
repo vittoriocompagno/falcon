@@ -28,7 +28,7 @@ pub(crate) enum Decision {
 }
 
 impl Decision {
-    fn status(self) -> &'static str {
+    pub(crate) fn status(self) -> &'static str {
         match self {
             Decision::Approved => "approved",
             Decision::Denied => "denied",
@@ -57,6 +57,32 @@ pub(crate) struct State {
     pub status: String,
     /// The approval already covered one action.
     pub used: bool,
+}
+
+/// An approval and its decision, as `falcon telegram` shows it.
+#[cfg(feature = "telegram")]
+#[derive(Debug)]
+pub(crate) struct Decided {
+    pub agent: String,
+    pub kind: String,
+    pub question: String,
+    pub status: String,
+    pub decided_by: Option<String>,
+    pub decided_via: Option<String>,
+    pub decided_at: Option<String>,
+}
+
+#[cfg(feature = "telegram")]
+impl Decided {
+    /// "approved by X via telegram at T", or the status alone.
+    pub(crate) fn line(&self) -> String {
+        match (&self.decided_by, &self.decided_via, &self.decided_at) {
+            (Some(by), Some(via), Some(at)) => {
+                format!("{} by {by} via {via} at {at}", self.status)
+            }
+            _ => self.status.clone(),
+        }
+    }
 }
 
 /// Opens the Falcon database with the approvals table in place.
@@ -146,6 +172,30 @@ pub(crate) fn pending(root: &Path) -> Result<Vec<Request>> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
+}
+
+/// Approval `id` with its decision, if it exists.
+#[cfg(feature = "telegram")]
+pub(crate) fn outcome(root: &Path, id: i64) -> Result<Option<Decided>> {
+    let db = database(root)?;
+    Ok(db
+        .query_row(
+            "SELECT agent, kind, question, status, decided_by, decided_via, decided_at
+             FROM approvals WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(Decided {
+                    agent: r.get(0)?,
+                    kind: r.get(1)?,
+                    question: r.get(2)?,
+                    status: r.get(3)?,
+                    decided_by: r.get(4)?,
+                    decided_via: r.get(5)?,
+                    decided_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 /// The state of approval `id`, if it exists.
