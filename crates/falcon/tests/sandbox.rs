@@ -7,10 +7,11 @@
     feature = "mcp"
 ))]
 
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 use std::{
     fs,
     os::unix::{fs::PermissionsExt, net::UnixListener},
-    path::{Path, PathBuf},
     process::Command,
 };
 use tempfile::{TempDir, tempdir};
@@ -340,6 +341,22 @@ fn landlock_confines_the_worker_to_the_root() {
     assert!(stderr.contains("Landlock"), "{stderr}");
 }
 
+/// Whether a test runs its Landlock case: Falcon refuses Landlock below ABI 9
+/// (the CI runner has 8), and `landlock_confines_the_worker_to_the_root`
+/// checks that refusal. `FALCON_TEST_LANDLOCK_ABI` overrides the kernel's
+/// version for these tests only, to try the skip on a newer kernel.
+#[cfg(target_os = "linux")]
+fn landlock_case(test: &str) -> bool {
+    let abi = std::env::var("FALCON_TEST_LANDLOCK_ABI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(landlock_abi);
+    if abi < 9 {
+        eprintln!("{test}: landlock skipped: ABI {abi}");
+    }
+    abi >= 9
+}
+
 /// The kernel's Landlock ABI version, 0 when Landlock is off.
 #[cfg(target_os = "linux")]
 fn landlock_abi() -> i64 {
@@ -480,6 +497,11 @@ fn agy_is_refused_inside_the_sandbox() {
 #[test]
 fn worker_cannot_make_falcon_run_a_command_on_the_host() {
     for mode in ["bubblewrap", "landlock"] {
+        if mode == "landlock"
+            && !landlock_case("worker_cannot_make_falcon_run_a_command_on_the_host")
+        {
+            continue;
+        }
         let setup = setup(mode);
         let pwned = setup.outside.with_file_name("pwned");
         let attack = format!(
@@ -533,6 +555,9 @@ fn workdir_containing_falcon_state_is_refused() {
 #[test]
 fn codex_configuration_is_read_only() {
     for mode in ["bubblewrap", "landlock"] {
+        if mode == "landlock" && !landlock_case("codex_configuration_is_read_only") {
+            continue;
+        }
         let setup = setup(mode);
         let codex = setup.home.join(".codex");
         fs::create_dir_all(codex.join("rules")).unwrap();
@@ -576,6 +601,7 @@ fn codex_configuration_is_read_only() {
 /// `CLAUDE.md` (symlinks, as on the user's machine), writes through them, and
 /// creates names that do not exist yet: `AGENTS.override.md`, prompts, skills,
 /// commands, agents, local settings and files a later session sources.
+#[cfg(target_os = "linux")]
 const PLANT: &str = r#"#!/bin/sh
 cat >/dev/null 2>&1 &
 cat "$HOME/.codex/AGENTS.md" "$HOME/.claude/CLAUDE.md" > seen.txt 2>/dev/null
@@ -600,6 +626,7 @@ exit 0
 "#;
 
 /// Files under the home directory whose content contains `PWNED`.
+#[cfg(target_os = "linux")]
 fn planted(home: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![home.to_path_buf()];
@@ -630,6 +657,11 @@ fn worker_cannot_leave_instructions_for_later_sessions() {
         ("codex", "bubblewrap"),
     ] {
         if worker == "codex" && !cfg!(feature = "worker-codex") {
+            continue;
+        }
+        if mode == "landlock"
+            && !landlock_case("worker_cannot_leave_instructions_for_later_sessions")
+        {
             continue;
         }
         let setup = setup(mode);
@@ -713,6 +745,7 @@ fn worker_cannot_leave_instructions_for_later_sessions() {
 /// Two agents at once, D15-6 (Vera's case): agent `b` waits holding its tool
 /// socket; agent `a` tries to reach it, directly and through the relay, to act
 /// as `b`. A socket without the turn's token is refused too, even its own.
+#[cfg(target_os = "linux")]
 const TWO_AGENTS: &str = r##"#!/usr/bin/env python3
 import json, os, socket, subprocess, sys, time
 args = sys.argv[1:]
@@ -765,6 +798,9 @@ result()
 #[test]
 fn worker_cannot_use_another_agents_tools() {
     for mode in ["bubblewrap", "landlock"] {
+        if mode == "landlock" && !landlock_case("worker_cannot_use_another_agents_tools") {
+            continue;
+        }
         let setup = setup(mode);
         for agent in ["a", "b"] {
             let dir = setup.root.join("agents").join(agent);

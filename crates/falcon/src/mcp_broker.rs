@@ -8,7 +8,7 @@
 //! bytes. The server keeps Falcon's environment (tool secrets such as the
 //! Tavily key), which the worker does not get.
 //!
-//! Each turn gets its own folder `<root>/.falcon-mcp/<id>` (mode 0700) with the
+//! Each turn gets its own folder `<root>/.falcon-mcp/<random id>` (mode 0700) with the
 //! socket and a random token. Only that turn's sandbox has the folder; the
 //! relay sends the token first and the broker drops connections without it, so
 //! another worker cannot act as this agent.
@@ -25,7 +25,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -54,20 +54,25 @@ impl Broker {
     /// `root`; the tools resolve the worker's files in `workdir`.
     pub(crate) fn start(root: &Path, workdir: &Path, server: &McpServer) -> Result<Self> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         let token = random_hex()?;
         let parent = root.join(SOCKET_DIR);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&parent)?;
-        let dir = parent.join(format!(
-            "{}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-            &random_hex()?[..8]
-        ));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        // A short random name: macOS limits socket paths to 103 bytes, and a
+        // temporary root there is already about 75. A taken name is retried.
+        let mut attempt = 0;
+        let dir = loop {
+            let dir = parent.join(&random_hex()?[..8]);
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => break dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => {
+                    attempt += 1
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
