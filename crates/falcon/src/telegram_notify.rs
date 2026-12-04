@@ -56,7 +56,7 @@ pub(super) fn default_spend_factor() -> f64 {
 }
 
 pub(super) fn default_spend_min_tokens() -> u64 {
-    200_000
+    100_000
 }
 
 /// Tables, the button secret, and the alert baseline: history from before
@@ -138,12 +138,12 @@ async fn approvals_out(shared: &Arc<Shared>) -> Result<()> {
         if known {
             continue;
         }
-        let text = format!(
-            "Approval {} ({}) from {}:\n\n{}",
+        let text = approval_text(
             request.id,
-            request.kind,
-            request.agent,
-            clean(&request.question)
+            &request.kind,
+            &request.agent,
+            &request.question,
+            None,
         );
         let keyboard = InlineKeyboardMarkup::new([[
             InlineKeyboardButton::callback("Yes", button(shared, route.0, request.id, 'y')),
@@ -204,12 +204,12 @@ async fn refresh(shared: &Shared, id: i64) -> Result<()> {
     let Some((chat, Some(message))) = row else {
         return Ok(());
     };
-    let text = format!(
-        "Approval {id} ({}) from {}:\n\n{}\n\n{}",
-        outcome.kind,
-        outcome.agent,
-        clean(&outcome.question),
-        outcome.line()
+    let text = approval_text(
+        id,
+        &outcome.kind,
+        &outcome.agent,
+        &outcome.question,
+        Some(&outcome.line()),
     );
     let request = shared
         .bot
@@ -356,6 +356,29 @@ fn same(a: &str, b: &str) -> bool {
 
 /// A question as plain text: control, bidirectional and zero-width
 /// characters (which could disguise what is approved) become spaces.
+/// The approval message: header, question and, once decided, the outcome,
+/// within Telegram's 4096 UTF-16 units. A long question is cut (with "…") so
+/// the outcome always fits when the message is edited.
+fn approval_text(
+    id: i64,
+    kind: &str,
+    agent: &str,
+    question: &str,
+    outcome: Option<&str>,
+) -> String {
+    let head = format!("Approval {id} ({kind}) from {agent}:\n\n");
+    let tail = outcome.map(|o| format!("\n\n{o}")).unwrap_or_default();
+    let units = |text: &str| text.encode_utf16().count();
+    let question = clean(question);
+    let room = super::MESSAGE_LIMIT.saturating_sub(units(&head) + units(&tail));
+    let question = if units(&question) <= room {
+        question
+    } else {
+        format!("{}…", super::truncate(&question, room.saturating_sub(1)))
+    };
+    format!("{head}{question}{tail}")
+}
+
 fn clean(text: &str) -> String {
     text.chars()
         .map(|c| {

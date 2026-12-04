@@ -1382,3 +1382,63 @@ fn notify_chat_outside_the_topics_is_refused() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// M17-1. A question near or over Telegram's 4096-unit limit is cut in the
+/// message, so both the request and the edit with the outcome fit.
+#[test]
+fn long_approval_question_is_cut_to_fit_with_the_outcome() {
+    let root = tempdir().unwrap();
+    setup(root.path(), &[("tester", None, "ok", 0)], "");
+    ask(root.path(), &"é".repeat(4090));
+    ask(root.path(), &"😀".repeat(3000));
+    let first = fake(vec![]);
+    assert_ok(&run_once(root.path(), &first));
+    let sent = first.sent();
+    assert_eq!(sent.len(), 2);
+    for call in &sent {
+        let text = text_of(call);
+        assert!(text.encode_utf16().count() <= 4096, "{}", text.len());
+        assert!(text.ends_with('…'), "cut is shown");
+    }
+    assert_ok(&falcon_cli(root.path(), &["deny", "1"]));
+    assert_ok(&falcon_cli(root.path(), &["approve", "2"]));
+
+    let second = fake(vec![]);
+    assert_ok(&run_once(root.path(), &second));
+    let edited = edits(&second);
+    assert_eq!(edited.len(), 2, "{}", edited.len());
+    for text in &edited {
+        assert!(text.encode_utf16().count() <= 4096, "{}", text.len());
+        assert!(
+            text.contains("… \n\n") || text.contains("…\n\n"),
+            "question cut before the outcome"
+        );
+        assert!(text.contains(" via terminal at "), "outcome kept");
+    }
+}
+
+/// Spending alert default floor: 100000 tokens a day, as in docs/telegram.md
+/// and ticket 17; 150000 tokens against a small average alerts.
+#[test]
+fn spending_alert_default_floor_is_100k_tokens() {
+    let root = tempdir().unwrap();
+    setup(root.path(), &[("tester", None, "ok", 0)], "");
+    let first = fake(vec![]);
+    assert_ok(&run_once(root.path(), &first));
+    sql(
+        root.path(),
+        "INSERT INTO tasks(id, agent, prompt, status) VALUES (9, 'tester', 'job', 'completed');
+         INSERT INTO turns(id, task_id, prompt, response, worker, model)
+           VALUES (9, 9, 'job', '', 'claude', 'opus');
+         INSERT INTO ledger(task_id, turn_id, agent, worker, model, input, cache_read, cache_write, output, ts)
+           VALUES (9, 9, 'tester', 'claude', 'opus', 140000, 0, 0, 10000, strftime('%Y-%m-%dT%H:%M:%fZ','now'));",
+    );
+    let second = fake(vec![]);
+    assert_ok(&run_once(root.path(), &second));
+    let texts: Vec<String> = second.sent().iter().map(text_of).collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("agent tester used 150000 tokens today"),
+        "{texts:?}"
+    );
+}
